@@ -1,0 +1,29 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Gearhead CAM application icon, 64 px and up: a machined-teal gear on a graphite tile with a G cut into its hub as a toolpath, the tool at its start. Smaller sizes: mitcad-small.svg. PNG and ICO files: tools/make-icons.sh. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3a3e"/>
+      <stop offset="1" stop-color="#0b1113"/>
+    </linearGradient>
+    <linearGradient id="gear" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7fe3ea"/>
+      <stop offset="0.55" stop-color="#2fb3bf"/>
+      <stop offset="1" stop-color="#00737d"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#tile)"/>
+  <rect x="8.75" y="8.75" width="238.5" height="238.5" rx="51.25" fill="none" stroke="#4f6a70" stroke-opacity="0.55" stroke-width="1.5"/>
+  <!-- Construction circles: the pitch circle and the tip circle. -->
+  <g fill="none" stroke="#9fe6ec" stroke-opacity="0.35" stroke-width="1.2">
+    <circle cx="128" cy="128" r="86" stroke-dasharray="6 5"/>
+    <circle cx="128" cy="128" r="108"/>
+  </g>
+  <path d="M117.6,54.7 L116.7,30.6 L139.3,30.6 L138.4,54.7 L155.6,59.3 L166.9,38.1 L186.4,49.3 L173.7,69.8 L186.2,82.3 L206.7,69.6 L217.9,89.1 L196.7,100.4 L201.3,117.6 L225.4,116.7 L225.4,139.3 L201.3,138.4 L196.7,155.6 L217.9,166.9 L206.7,186.4 L186.2,173.7 L173.7,186.2 L186.4,206.7 L166.9,217.9 L155.6,196.7 L138.4,201.3 L139.3,225.4 L116.7,225.4 L117.6,201.3 L100.4,196.7 L89.1,217.9 L69.6,206.7 L82.3,186.2 L69.8,173.7 L49.3,186.4 L38.1,166.9 L59.3,155.6 L54.7,138.4 L30.6,139.3 L30.6,116.7 L54.7,117.6 L59.3,100.4 L38.1,89.1 L49.3,69.6 L69.8,82.3 L82.3,69.8 L69.6,49.3 L89.1,38.1 L100.4,59.3Z" fill="url(#gear)" stroke="#c9f4f7" stroke-opacity="0.6" stroke-width="1.2" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="52" fill="#0f181a" fill-opacity="0.35"/>
+  <circle cx="128" cy="128" r="36" fill="#0d1416"/>
+  <!-- G for Gearhead, drawn as a toolpath. -->
+  <path d="M146.4,112.6 A24,24 0 1 0 152.0,128.0 L130.0,128.0" fill="none" stroke="#ffffff" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="146.4" cy="112.6" r="7.5" fill="#ffffff"/>
+  <circle cx="146.4" cy="112.6" r="3" fill="#00737d"/>
+</svg>

@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT
+// Material ▸ of the context menus (mitcad#1046): the design's materials
+// and the targets' current one first, then the library materials assigned
+// last that the design does not have (the newest first, at most eight);
+// the check mark only when every target has the same material; the recent
+// list in the settings, the design's own materials never in it; the
+// Replace Appearance question only for an appearance set by hand that the
+// new material does not offer (mitcad#1067).
+#include "UnitTests.hpp"
+#include "print/MaterialMenuChoices.hpp"
+
+#include <cstdio>
+
+#include <QCoreApplication>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QSettings>
+#include <QString>
+#include <QStringList>
+#include <QTemporaryDir>
+#include <QVector>
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char* expression, int line) {
+  if (!condition) {
+    std::fprintf(stderr, "material_menu.cpp:%d: check failed: %s\n", line, expression);
+    ++failures;
+  }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+using mitcad::MaterialChoice;
+using mitcad::MaterialMenuRows;
+
+MaterialChoice choice(const char* key, bool inDesign) {
+  MaterialChoice result;
+  result.key = QString::fromLatin1(key);
+  result.inDesign = inDesign;
+  return result;
+}
+
+// As `library_items` lists them: the built-ins first, then by name.
+QVector<MaterialChoice> items() {
+  QVector<MaterialChoice> list;
+  list.append(choice("mitcad/steel", false)); // 0: unused built-in
+  list.append(choice("mitcad/abs", true));    // 1: a body uses it
+  list.append(choice("mitcad/pla", false));   // 2
+  list.append(choice("design/acme_petg", true)); // 3: the design's own
+  list.append(choice("user/bench_pla", false));  // 4: in My library, not in the design
+  list.append(choice("mitcad/petg", true));      // 5: the base library's, copied in
+  list.append(choice("project/shop_asa", false)); // 6
+  return list;
+}
+
+void rowTests() {
+  // The design's in the items' order; the current one (default steel)
+  // with them although no body names it.
+  MaterialMenuRows rows = mitcad::materialMenuRows(items(), {QStringLiteral("mitcad/steel")}, {});
+  CHECK(rows.design == (QVector<int>{0, 1, 3, 5}));
+  CHECK(rows.recent.isEmpty());
+  // Recent: the newest first; one in the design (petg, abs) and one gone
+  // (nylon) left out.
+  rows = mitcad::materialMenuRows(items(), {},
+                                  {QStringLiteral("project/shop_asa"), QStringLiteral("mitcad/petg"),
+                                   QStringLiteral("user/nylon"), QStringLiteral("user/bench_pla"),
+                                   QStringLiteral("mitcad/abs"), QStringLiteral("mitcad/pla")});
+  CHECK(rows.design == (QVector<int>{1, 3, 5}));
+  CHECK(rows.recent == (QVector<int>{6, 4, 2}));
+  // At most `limit` of them.
+  rows = mitcad::materialMenuRows(items(), {},
+                                  {QStringLiteral("project/shop_asa"), QStringLiteral("user/bench_pla"),
+                                   QStringLiteral("mitcad/pla")},
+                                  2);
+  CHECK(rows.recent == (QVector<int>{6, 4}));
+  // A recent one a target is made of is the design's, not recent.
+  rows = mitcad::materialMenuRows(items(), {QStringLiteral("mitcad/pla")}, {QStringLiteral("mitcad/pla")});
+  CHECK(rows.design == (QVector<int>{1, 2, 3, 5}));
+  CHECK(rows.recent.isEmpty());
+}
+
+void checkMarkTests() {
+  CHECK(mitcad::commonMaterial({}).isEmpty());
+  CHECK(mitcad::commonMaterial({QStringLiteral("mitcad/abs")}) == QStringLiteral("mitcad/abs"));
+  CHECK(mitcad::commonMaterial({QStringLiteral("mitcad/abs"), QStringLiteral("mitcad/abs")}) ==
+        QStringLiteral("mitcad/abs"));
+  // Two bodies of different materials, or one of none: no check mark.
+  CHECK(mitcad::commonMaterial({QStringLiteral("mitcad/abs"), QStringLiteral("mitcad/pla")}).isEmpty());
+  CHECK(mitcad::commonMaterial({QString(), QString()}).isEmpty());
+}
+
+void recentListTests() {
+  const QStringList list{QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c")};
+  CHECK(mitcad::withRecentMaterial(list, QStringLiteral("c")) ==
+        (QStringList{QStringLiteral("c"), QStringLiteral("a"), QStringLiteral("b")}));
+  CHECK(mitcad::withRecentMaterial(list, QStringLiteral("d"), 3) ==
+        (QStringList{QStringLiteral("d"), QStringLiteral("a"), QStringLiteral("b")}));
+  QStringList many;
+  for (int i = 0; i < 12; ++i) {
+    many = mitcad::withRecentMaterial(many, QStringLiteral("user/m%1").arg(i));
+  }
+  CHECK(many.size() == mitcad::kRecentMaterials);
+  CHECK(many.first() == QStringLiteral("user/m11"));
+  CHECK(many.last() == QStringLiteral("user/m4"));
+
+  CHECK(mitcad::isLibraryPlace(QStringLiteral("mitcad")));
+  CHECK(mitcad::isLibraryPlace(QStringLiteral("user")));
+  CHECK(mitcad::isLibraryPlace(QStringLiteral("project")));
+  CHECK(!mitcad::isLibraryPlace(QStringLiteral("design")));
+  CHECK(!mitcad::isLibraryPlace(QString()));
+
+  // Kept in the settings and read back; the design's own are not kept.
+  CHECK(mitcad::recentMaterials().isEmpty());
+  mitcad::rememberRecentMaterial(QStringLiteral("mitcad"), QStringLiteral("mitcad/petg"));
+  mitcad::rememberRecentMaterial(QStringLiteral("design"), QStringLiteral("design/acme_petg"));
+  mitcad::rememberRecentMaterial(QStringLiteral("user"), QStringLiteral("user/bench_pla"));
+  mitcad::rememberRecentMaterial(QStringLiteral("mitcad"), QStringLiteral("mitcad/petg"));
+  CHECK(mitcad::recentMaterials() == (QStringList{QStringLiteral("mitcad/petg"), QStringLiteral("user/bench_pla")}));
+  QSettings().remove(QStringLiteral("materials"));
+}
+
+// The Appearance tool's recent appearances (mitcad#1685): the latest
+// first, each once, at most five, kept in the settings; the picker lists
+// those it knows.
+void recentAppearanceTests() {
+  CHECK(mitcad::recentAppearances().isEmpty());
+  mitcad::rememberRecentAppearance(QStringLiteral("filament_black"));
+  mitcad::rememberRecentAppearance(QStringLiteral("paint_red"));
+  CHECK(mitcad::recentAppearances() ==
+        (QStringList{QStringLiteral("paint_red"), QStringLiteral("filament_black")}));
+  // Chosen again: first again, not twice; nothing for an empty id.
+  mitcad::rememberRecentAppearance(QStringLiteral("filament_black"));
+  mitcad::rememberRecentAppearance(QString());
+  CHECK(mitcad::recentAppearances() ==
+        (QStringList{QStringLiteral("filament_black"), QStringLiteral("paint_red")}));
+  for (int i = 0; i < 7; ++i) {
+    mitcad::rememberRecentAppearance(QStringLiteral("look%1").arg(i));
+  }
+  CHECK(mitcad::recentAppearances().size() == mitcad::kRecentAppearances);
+  CHECK(mitcad::recentAppearances().first() == QStringLiteral("look6"));
+  CHECK(mitcad::recentAppearances().last() == QStringLiteral("look2"));
+  // Kept apart from the recent materials.
+  CHECK(mitcad::recentMaterials().isEmpty());
+
+  // The picker's rows: only the appearances it lists (a design's own of
+  // another design, a deleted one: left out), in the recent order.
+  const QStringList known{QStringLiteral("chrome"), QStringLiteral("paint_red"), QStringLiteral("filament_black")};
+  const QStringList recent{QStringLiteral("filament_black"), QStringLiteral("custom1"), QStringLiteral("paint_red")};
+  CHECK(mitcad::recentAppearanceRows(known, recent) ==
+        (QStringList{QStringLiteral("filament_black"), QStringLiteral("paint_red")}));
+  CHECK(mitcad::recentAppearanceRows(known, recent, 1) == QStringList{QStringLiteral("filament_black")});
+  CHECK(mitcad::recentAppearanceRows(known, QStringList()).isEmpty());
+  QSettings().remove(QStringLiteral("appearances/recent"));
+  CHECK(mitcad::recentAppearances().isEmpty());
+}
+
+QJsonObject bodyRow(const char* appearance, bool byHand) {
+  QJsonObject row{{QStringLiteral("uid"), QStringLiteral("b1")}, {QStringLiteral("name"), QStringLiteral("Body1")}};
+  if (appearance != nullptr) {
+    row.insert(QStringLiteral("appearance"), QString::fromLatin1(appearance));
+  }
+  if (byHand) {
+    row.insert(QStringLiteral("appearance_set_by_hand"), true);
+  }
+  return row;
+}
+
+// Replace Appearance (mitcad#1067): asked only for an appearance set by
+// hand that the new material does not offer.
+void replaceAppearanceTests() {
+  // A material's list from its fields: the default first, once, whether
+  // the list has it or not.
+  const QJsonObject pla{{QStringLiteral("appearance"), QStringLiteral("bright_green")},
+                        {QStringLiteral("appearances"),
+                         QJsonArray{QStringLiteral("plastic_black"), QStringLiteral("translucent_blue")}}};
+  const QStringList offered{QStringLiteral("bright_green"), QStringLiteral("plastic_black"),
+                            QStringLiteral("translucent_blue")};
+  CHECK(mitcad::materialAppearances(pla) == offered);
+  const QJsonObject row{{QStringLiteral("appearance"), QStringLiteral("bright_green")},
+                        {QStringLiteral("appearances"),
+                         QJsonArray{QStringLiteral("bright_green"), QStringLiteral("plastic_black"),
+                                    QStringLiteral("translucent_blue")}}};
+  CHECK(mitcad::materialAppearances(row) == offered);
+  CHECK(mitcad::materialAppearances(QJsonObject{{QStringLiteral("appearance"), QStringLiteral("steel")}}) ==
+        QStringList{QStringLiteral("steel")});
+  CHECK(mitcad::materialAppearances(QJsonObject()).isEmpty());
+
+  // Set by hand: asked unless the material offers it, its default or
+  // another of its list.
+  CHECK(mitcad::asksToReplaceAppearance(bodyRow("paint_red", true), offered));
+  CHECK(!mitcad::asksToReplaceAppearance(bodyRow("bright_green", true), offered));
+  CHECK(!mitcad::asksToReplaceAppearance(bodyRow("translucent_blue", true), offered));
+  // Not set by hand (the material's own): never asked.
+  CHECK(!mitcad::asksToReplaceAppearance(bodyRow("paint_red", false), offered));
+  CHECK(!mitcad::asksToReplaceAppearance(bodyRow(nullptr, false), offered));
+  // A material that offers none: asked about any set by hand.
+  CHECK(mitcad::asksToReplaceAppearance(bodyRow("translucent_blue", true), QStringList()));
+}
+
+// Appearance ▸ (mitcad#4924): the design's appearances (its own and the
+// library's it uses, in the query's order), then the recent ones not among
+// them, the newest first, at most five; the library's others are left to
+// the class submenus.
+void appearanceRowTests() {
+  const auto look = [](const char* id, bool library) {
+    mitcad::AppearanceChoice result;
+    result.id = QString::fromLatin1(id);
+    result.library = library;
+    return result;
+  };
+  // As the `appearances` query lists them: the library's, then the design's.
+  const QVector<mitcad::AppearanceChoice> known{look("steel_satin", true),    look("brass_polished", true),
+                                                look("paint_red", true),      look("paint_blue", true),
+                                                look("filament_black", true), look("red_copy", false)};
+  // A fresh profile: no recent ones; the used one and the design's own.
+  mitcad::AppearanceMenuRows rows = mitcad::appearanceMenuRows(known, {QStringLiteral("steel_satin")}, {});
+  CHECK(rows.design == (QStringList{QStringLiteral("steel_satin"), QStringLiteral("red_copy")}));
+  CHECK(rows.recent.isEmpty());
+  // Recent: one in the design (red_copy) and one gone (gone_look) left out.
+  rows = mitcad::appearanceMenuRows(known, {QStringLiteral("steel_satin")},
+                                    {QStringLiteral("paint_blue"), QStringLiteral("red_copy"),
+                                     QStringLiteral("gone_look"), QStringLiteral("brass_polished")});
+  CHECK(rows.design == (QStringList{QStringLiteral("steel_satin"), QStringLiteral("red_copy")}));
+  CHECK(rows.recent == (QStringList{QStringLiteral("paint_blue"), QStringLiteral("brass_polished")}));
+  // At most `limit`.
+  rows = mitcad::appearanceMenuRows(known, {}, {QStringLiteral("paint_blue"), QStringLiteral("brass_polished")}, 1);
+  CHECK(rows.recent == QStringList{QStringLiteral("paint_blue")});
+  // Used ones in the query's order, each once.
+  rows = mitcad::appearanceMenuRows(known, {QStringLiteral("paint_red"), QStringLiteral("steel_satin"),
+                                            QStringLiteral("paint_red")},
+                                    {QStringLiteral("paint_red")});
+  CHECK(rows.design ==
+        (QStringList{QStringLiteral("steel_satin"), QStringLiteral("paint_red"), QStringLiteral("red_copy")}));
+  CHECK(rows.recent.isEmpty());
+
+  // What the design uses: the bodies' and the faces' own, the default and
+  // the components' appearances of the materials it has; an unused
+  // built-in's left out.
+  const QJsonArray bodies{
+      QJsonObject{{QStringLiteral("uid"), QStringLiteral("F1.b0")},
+                  {QStringLiteral("appearance"), QStringLiteral("paint_red")}},
+      QJsonObject{{QStringLiteral("uid"), QStringLiteral("F2.b0")},
+                  {QStringLiteral("face_appearances"),
+                   QJsonArray{QJsonObject{{QStringLiteral("face"), QStringLiteral("F2:end(c1)")},
+                                          {QStringLiteral("appearance"), QStringLiteral("brass_polished")},
+                                          {QStringLiteral("faces"), QJsonArray{QStringLiteral("F2:end(c1)")}}}}}}};
+  const QJsonArray materials{
+      QJsonObject{{QStringLiteral("id"), QStringLiteral("steel")},
+                  {QStringLiteral("built_in"), true},
+                  {QStringLiteral("appearance"), QStringLiteral("steel_satin")}},
+      QJsonObject{{QStringLiteral("id"), QStringLiteral("abs")},
+                  {QStringLiteral("built_in"), true},
+                  {QStringLiteral("appearance"), QStringLiteral("plastic_white")},
+                  {QStringLiteral("components"), QJsonArray{QStringLiteral("C1")}},
+                  {QStringLiteral("component_appearances"),
+                   QJsonObject{{QStringLiteral("C1"), QStringLiteral("paint_blue")}}}},
+      QJsonObject{{QStringLiteral("id"), QStringLiteral("acme_petg")},
+                  {QStringLiteral("built_in"), false},
+                  {QStringLiteral("appearance"), QStringLiteral("paint_red")}}};
+  CHECK(mitcad::usedAppearances(bodies, materials) ==
+        (QStringList{QStringLiteral("paint_red"), QStringLiteral("brass_polished"), QStringLiteral("plastic_white"),
+                     QStringLiteral("paint_blue")}));
+  CHECK(mitcad::usedAppearances(QJsonArray(), QJsonArray()).isEmpty());
+
+  // What a target shows: a face its own, else the body's, else the
+  // material's; a face by its name as assigned or as found now.
+  const QJsonObject painted = bodies.at(1).toObject();
+  CHECK(mitcad::targetAppearance(painted, QStringLiteral("F2:end(c1)"), QStringLiteral("steel_satin")) ==
+        QStringLiteral("brass_polished"));
+  CHECK(mitcad::targetAppearance(painted, QStringLiteral("F2:side(c2)"), QStringLiteral("steel_satin")) ==
+        QStringLiteral("steel_satin"));
+  CHECK(mitcad::targetAppearance(painted, QString(), QStringLiteral("steel_satin")) ==
+        QStringLiteral("steel_satin"));
+  CHECK(mitcad::targetAppearance(bodies.at(0).toObject(), QStringLiteral("F1:end(c1)"),
+                                 QStringLiteral("steel_satin")) == QStringLiteral("paint_red"));
+  CHECK(mitcad::targetAppearance(QJsonObject(), QString(), QString()).isEmpty());
+  // The check mark: one appearance shown by all targets only.
+  CHECK(mitcad::commonMaterial({QStringLiteral("paint_red"), QStringLiteral("paint_red")}) ==
+        QStringLiteral("paint_red"));
+  CHECK(mitcad::commonMaterial({QStringLiteral("paint_red"), QStringLiteral("steel_satin")}).isEmpty());
+}
+
+// Material ▸'s library groups (mitcad#4924): Gearhead CAM's library materials
+// the design has left out, by group in the groups' order; an unknown
+// group is Other; items not offered there and empty groups left out.
+void materialGroupTests() {
+  const auto grouped = [](const char* key, bool inDesign, const char* group, bool offered) {
+    MaterialChoice result = choice(key, inDesign);
+    result.group = QString::fromLatin1(group);
+    result.grouped = offered;
+    return result;
+  };
+  const QVector<MaterialChoice> list{
+      grouped("mitcad/steel", false, "metals", true),           // 0
+      grouped("mitcad/abs", true, "plastics", true),            // 1: in the design
+      grouped("mitcad/pla", false, "fdm_plastics", true),       // 2
+      grouped("design/acme_petg", true, "fdm_plastics", false), // 3: the design's own
+      grouped("user/bench_pla", false, "fdm_plastics", false),  // 4: My library
+      grouped("mitcad/brass", false, "metals", true),           // 5
+      grouped("mitcad/odd", false, "", true)};                  // 6: no group
+  const QStringList groups{QStringLiteral("metals"), QStringLiteral("plastics"), QStringLiteral("fdm_plastics"),
+                           QStringLiteral("resins"), QStringLiteral("wood"), QStringLiteral("other")};
+  const MaterialMenuRows rows = mitcad::materialMenuRows(list, {}, {});
+  CHECK(rows.design == (QVector<int>{1, 3}));
+  const QVector<mitcad::MaterialGroupRows> result = mitcad::materialLibraryGroups(list, rows, groups);
+  CHECK(result.size() == 3);
+  if (result.size() == 3) {
+    CHECK(result[0].group == QStringLiteral("metals"));
+    CHECK(result[0].items == (QVector<int>{0, 5}));
+    CHECK(result[1].group == QStringLiteral("fdm_plastics"));
+    CHECK(result[1].items == QVector<int>{2});
+    CHECK(result[2].group == QStringLiteral("other"));
+    CHECK(result[2].items == QVector<int>{6});
+  }
+  // A target's material is the design's row, not a group's.
+  const MaterialMenuRows current = mitcad::materialMenuRows(list, {QStringLiteral("mitcad/steel")}, {});
+  const QVector<mitcad::MaterialGroupRows> withSteel = mitcad::materialLibraryGroups(list, current, groups);
+  CHECK(!withSteel.isEmpty() && withSteel.first().items == QVector<int>{5});
+}
+
+} // namespace
+
+int materialMenuTests() {
+  rowTests();
+  checkMarkTests();
+  replaceAppearanceTests();
+  appearanceRowTests();
+  materialGroupTests();
+  // The settings in a folder of the test's own, never the user's.
+  QTemporaryDir directory;
+  CHECK(directory.isValid());
+  const QSettings::Format format = QSettings::defaultFormat();
+  const QString organization = QCoreApplication::organizationName();
+  const QString application = QCoreApplication::applicationName();
+  QCoreApplication::setOrganizationName(QStringLiteral("MitcadTest"));
+  QCoreApplication::setApplicationName(QStringLiteral("material_menu"));
+  QSettings::setDefaultFormat(QSettings::IniFormat);
+  QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+  CHECK(QSettings().fileName().startsWith(directory.path()));
+  recentListTests();
+  recentAppearanceTests();
+  QSettings::setDefaultFormat(format);
+  QCoreApplication::setOrganizationName(organization);
+  QCoreApplication::setApplicationName(application);
+  return failures;
+}
+MITCAD_UNIT_TEST(materialMenuTests);

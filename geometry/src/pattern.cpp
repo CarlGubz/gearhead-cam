@@ -1,0 +1,1726 @@
+// SPDX-License-Identifier: MIT
+#include "mitcad/geometry/pattern.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <numeric>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include <Message_Alert.hxx>
+#include <Message_Report.hxx>
+#include <TopoDS_AlertWithShape.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BOPAlgo_Alerts.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Defeaturing.hxx>
+#include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <BRepGProp.hxx>
+#include <BRepLib.hxx>
+#include <BRepTools_WireExplorer.hxx>
+#include <BRepTopAdaptor_FClass2d.hxx>
+#include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
+#include <Bnd_Box.hxx>
+#include <ElCLib.hxx>
+#include <GProp_GProps.hxx>
+#include <GeomAPI.hxx>
+#include <GeomAPI_ProjectPointOnCurve.hxx>
+#include <GeomAbs_SurfaceType.hxx>
+#include <GeomAdaptor_Surface.hxx>
+#include <GeomProjLib.hxx>
+#include <Geom2d_Curve.hxx>
+#include <Geom2d_Line.hxx>
+#include <Geom_Curve.hxx>
+#include <Geom_Plane.hxx>
+#include <Precision.hxx>
+#include <ShapeAnalysis_Surface.hxx>
+#include <Standard_Type.hxx>
+#include <TopoDS_Vertex.hxx>
+#include <gp_Dir2d.hxx>
+#include <gp_Pnt2d.hxx>
+#include <gp_Vec2d.hxx>
+#include <NCollection_List.hxx>
+#include <ShapeAnalysis_FreeBounds.hxx>
+#include <ShapeFix_Face.hxx>
+#include <TopExp.hxx>
+#include <TopExp_Explorer.hxx>
+#include <NCollection_HSequence.hxx>
+#include <NCollection_DataMap.hxx>
+#include <NCollection_IndexedDataMap.hxx>
+#include <NCollection_IndexedMap.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
+#include <TopLoc_Location.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
+#include <TopoDS_Iterator.hxx>
+#include <TopoDS_Shell.hxx>
+#include <TopoDS_Solid.hxx>
+#include <TopoDS_Wire.hxx>
+#include <gp_Pln.hxx>
+
+#include "face_join.hpp"
+#include "history.hpp"
+#include "mitcad/analysis/common.hpp"
+#include "mitcad/geometry/cancel.hpp"
+#include "mitcad/geometry/query.hpp"
+#include "union_groups.hpp"
+#include "util.hpp"
+
+namespace mitcad::geometry {
+namespace {
+
+constexpr double kTolerance = 1.0e-6;
+
+// The first fuzzy value a union within a tolerance tries (mm, mitcad#397;
+// as a join's, boolean.cpp).
+constexpr double kFuzzyStart = 1.0e-5;
+
+// The most shapes with free-form faces that a union joins after the
+// elementary ones (united, mitcad#400 and mitcad#1273).
+constexpr std::size_t kFewFreeForm = 4;
+
+// The fewest shapes a union looks for near misses between before it unites
+// them all (united, mitcad#1278): a union of fewer, made again where it went
+// wrong, costs little.
+constexpr std::size_t kProbeFrom = 8;
+
+double area(const TopoDS_Shape& face) {
+  GProp_GProps props;
+  BRepGProp::SurfaceProperties(face, props);
+  return props.Mass();
+}
+
+std::optional<gp_Pln> plane_of(const TopoDS_Face& face) {
+  const Handle(Geom_Surface) surface = BRep_Tool::Surface(face);
+  const Handle(Geom_Plane) plane = Handle(Geom_Plane)::DownCast(surface);
+  if (plane.IsNull()) {
+    return std::nullopt;
+  }
+  return plane->Pln();
+}
+
+// Caps on the body's curved faces (mitcad#3002) are never coplanar.
+bool coplanar(const TopoDS_Face& a, const TopoDS_Face& b) {
+  const std::optional<gp_Pln> pa = plane_of(a);
+  const std::optional<gp_Pln> pb = plane_of(b);
+  return pa && pb && pa->Axis().Direction().IsParallel(pb->Axis().Direction(), 1.0e-9) &&
+         pa->Distance(pb->Location()) <= kTolerance;
+}
+
+// True when a vertex of `inner` lies inside `outer`.
+bool contains(const TopoDS_Face& outer, const TopoDS_Face& inner) {
+  TopExp_Explorer vertex(inner, TopAbs_VERTEX);
+  gp_Pnt point;
+  if (vertex.More()) {
+    point = BRep_Tool::Pnt(TopoDS::Vertex(vertex.Current()));
+  } else {
+    // A wire of one closed edge without a vertex: a point on the edge.
+    TopExp_Explorer edge(inner, TopAbs_EDGE);
+    if (!edge.More()) {
+      return false;
+    }
+    double first = 0.0;
+    double last = 0.0;
+    const Handle(Geom_Curve) curve = BRep_Tool::Curve(TopoDS::Edge(edge.Current()), first, last);
+    point = curve->Value(first);
+  }
+  BRepClass_FaceClassifier classifier(outer, point, kTolerance);
+  return classifier.State() == TopAbs_IN;
+}
+
+// Caps across openings: a cap inside a larger coplanar cap becomes its hole.
+std::vector<TopoDS_Face> nest(std::vector<TopoDS_Face> caps) {
+  std::stable_sort(caps.begin(), caps.end(), [](const TopoDS_Face& a, const TopoDS_Face& b) {
+    return area(a) > area(b);
+  });
+  std::vector<TopoDS_Face> result;
+  for (const TopoDS_Face& cap : caps) {
+    bool hole = false;
+    for (TopoDS_Face& outer : result) {
+      if (!coplanar(outer, cap) || !contains(outer, cap)) {
+        continue;
+      }
+      BRepBuilderAPI_MakeFace maker(outer);
+      for (TopExp_Explorer wire(cap, TopAbs_WIRE); wire.More(); wire.Next()) {
+        maker.Add(TopoDS::Wire(wire.Current()));
+      }
+      ShapeFix_Face fix(maker.Face());
+      fix.FixOrientation();
+      outer = fix.Face();
+      hole = true;
+      break;
+    }
+    if (!hole) {
+      result.push_back(cap);
+    }
+  }
+  return result;
+}
+
+// The orientation an edge has in a face, as the face uses it.
+TopAbs_Orientation orientation_in(const TopoDS_Shape& face, const TopoDS_Shape& edge) {
+  for (TopExp_Explorer it(face, TopAbs_EDGE); it.More(); it.Next()) {
+    if (it.Current().IsSame(edge)) {
+      return it.Current().Orientation();
+    }
+  }
+  return TopAbs_EXTERNAL;
+}
+
+using EdgeMap = NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>;
+using AncestorMap =
+    NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>;
+using ShapeSet = NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>;
+
+// The cap across an opening that does not lie in a plane (mitcad#3002: the
+// faces of slots cut into a round body): the part of the body's surface
+// beside the opening that the opening bounds, as the body's face there
+// held it before the faces were cut into it. `original_of` gives the body's
+// edge of each copied edge, `owners` the body's faces at each of its edges,
+// `selected` the faces of the tool. Empty when the faces beside the
+// opening are not one surface of the body (the opening then has no surface
+// of the body to close it with) or an edge of it is a seam there.
+std::optional<TopoDS_Face> cap_on_body(const TopoDS_Wire& wire, const EdgeMap& original_of,
+                                       const AncestorMap& owners, const ShapeSet& selected) {
+  BRep_Builder builder;
+  TopoDS_Face cap;
+  Handle(Geom_Surface) surface;
+  TopLoc_Location location;
+  // Whether the wire runs each edge the other way round from the body's
+  // face beside it, as the cap must (that face lies outside the opening).
+  int along = 0;
+  int against = 0;
+  for (TopExp_Explorer it(wire, TopAbs_EDGE); it.More(); it.Next()) {
+    const TopoDS_Edge& edge = TopoDS::Edge(it.Current());
+    const TopoDS_Shape* original = original_of.Seek(edge);
+    if (original == nullptr || !owners.Contains(*original)) {
+      return std::nullopt;
+    }
+    TopoDS_Face beside;
+    for (NCollection_List<TopoDS_Shape>::Iterator face(owners.FindFromKey(*original)); face.More();
+         face.Next()) {
+      if (!selected.Contains(face.Value())) {
+        beside = TopoDS::Face(face.Value());
+        break;
+      }
+    }
+    if (beside.IsNull() || BRep_Tool::IsClosed(TopoDS::Edge(*original), beside)) {
+      return std::nullopt;
+    }
+    TopLoc_Location at;
+    const Handle(Geom_Surface)& on = BRep_Tool::Surface(beside, at);
+    if (surface.IsNull()) {
+      surface = on;
+      location = at;
+      builder.MakeFace(cap, surface, location, kTolerance);
+    } else if (on != surface || !at.IsEqual(location)) {
+      return std::nullopt;
+    }
+    double first = 0.0;
+    double last = 0.0;
+    const Handle(Geom2d_Curve) pcurve = BRep_Tool::CurveOnSurface(TopoDS::Edge(*original), beside, first, last);
+    if (pcurve.IsNull()) {
+      return std::nullopt;
+    }
+    // The copy is the body's edge exactly (same curve, same parameters):
+    // its curve on the surface is the body's. Only the copy is changed.
+    builder.UpdateEdge(edge, pcurve, cap, std::max(kTolerance, BRep_Tool::Tolerance(edge)));
+    const TopAbs_Orientation there = orientation_in(beside, *original);
+    // The copy runs as the body's edge does (`original_of` holds both
+    // forward), so its orientations compare with the body's directly.
+    if (it.Current().Orientation() == there) {
+      ++along;
+    } else {
+      ++against;
+    }
+  }
+  if (cap.IsNull() || (along > 0 && against > 0)) {
+    return std::nullopt;
+  }
+  builder.Add(cap, against > 0 ? wire : TopoDS::Wire(wire.Reversed()));
+  if (!detail::is_valid(cap)) {
+    return std::nullopt;
+  }
+  return cap;
+}
+
+// Whether MITCAD_TRACE_FACE_TOOL is set (not empty): face_tool then says on
+// the standard error how it closes an opening that runs over several faces
+// of the body (lines `face tool: ...`: the opening's edges with the body's
+// face beside each, where the curve between two of those faces came from,
+// and what the kernel's removal of the faces from the body gives, with the
+// faces and edges it names); nothing else changes (mitcad#4476).
+bool tracing_face_tool() {
+#ifdef _WIN32
+  char* value = nullptr;
+  std::size_t length = 0;
+  if (_dupenv_s(&value, &length, "MITCAD_TRACE_FACE_TOOL") != 0 || value == nullptr) {
+    return false;
+  }
+  const bool on = value[0] != '\0';
+  std::free(value);
+  return on;
+#else
+  const char* value = std::getenv("MITCAD_TRACE_FACE_TOOL");
+  return value != nullptr && value[0] != '\0';
+#endif
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void trace_face_tool(const char* format, ...) {
+  if (!tracing_face_tool()) {
+    return;
+  }
+  char line[1024];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(line, sizeof line, format, args);
+  va_end(args);
+  std::fprintf(stderr, "face tool: %s\n", line);
+}
+
+// The names of the body's face `face`, for the trace.
+std::string names_of(const Shape& body, const TopoDS_Shape& face) {
+  for (int i = 0; i < body.face_count(); ++i) {
+    if (!body.face(i).IsSame(face)) {
+      continue;
+    }
+    std::string all;
+    for (const std::string& name : body.face_names(i)) {
+      all += (all.empty() ? "" : " ") + name;
+    }
+    return all.empty() ? "an unnamed one, index " + std::to_string(i) : all;
+  }
+  return "a face not of the body";
+}
+
+// An edge's ends, for the trace.
+std::string ends_of(const TopoDS_Shape& edge) {
+  TopoDS_Vertex first;
+  TopoDS_Vertex last;
+  TopExp::Vertices(TopoDS::Edge(edge), first, last);
+  char text[160];
+  const gp_Pnt a = first.IsNull() ? gp_Pnt() : BRep_Tool::Pnt(first);
+  const gp_Pnt b = last.IsNull() ? gp_Pnt() : BRep_Tool::Pnt(last);
+  std::snprintf(text, sizeof text, "(%.6f %.6f %.6f)-(%.6f %.6f %.6f)", a.X(), a.Y(), a.Z(), b.X(), b.Y(),
+                b.Z());
+  return text;
+}
+
+// What the kernel's removal of the faces from the body gives (the trace
+// only, mitcad#4476): done or not, and its errors and warnings with the
+// faces (by their names where they are the body's) and edges they name.
+void trace_removal(const Shape& body, const std::vector<int>& indices) {
+  if (!tracing_face_tool()) {
+    return;
+  }
+  BRepAlgoAPI_Defeaturing removal;
+  removal.SetShape(body.occt());
+  for (int f : indices) {
+    removal.AddFaceToRemove(body.face(f));
+  }
+  removal.SetRunParallel(false);
+  removal.SetToFillHistory(false);
+  try {
+    detail::build(removal);
+  } catch (const Cancelled&) {
+    throw;
+  } catch (const std::exception& error) {
+    trace_face_tool("removal of the faces threw: %s", error.what());
+    return;
+  }
+  const bool done = removal.IsDone() && !removal.HasErrors();
+  trace_face_tool("removal of the faces from the body: %s", done ? "done" : "failed");
+  for (const Message_Gravity gravity : {Message_Warning, Message_Fail}) {
+    for (const occ::handle<Message_Alert>& alert : removal.GetReport()->GetAlerts(gravity)) {
+      std::string shapes;
+      const occ::handle<TopoDS_AlertWithShape> with = occ::down_cast<TopoDS_AlertWithShape>(alert);
+      if (!with.IsNull()) {
+        for (TopExp_Explorer face(with->GetShape(), TopAbs_FACE); face.More(); face.Next()) {
+          shapes += " [" + names_of(body, face.Current()) + "]";
+        }
+        for (TopExp_Explorer edge(with->GetShape(), TopAbs_EDGE); edge.More(); edge.Next()) {
+          shapes += " an edge at " + ends_of(edge.Current());
+        }
+      }
+      trace_face_tool("removal %s: %s%.800s", gravity == Message_Fail ? "error" : "warning",
+                      alert->DynamicType()->Name(), shapes.c_str());
+    }
+  }
+  if (done) {
+    GProp_GProps before;
+    BRepGProp::VolumeProperties(body.occt(), before);
+    GProp_GProps after;
+    BRepGProp::VolumeProperties(removal.Shape(), after);
+    trace_face_tool("removal: volume %.6f before, %.6f after", before.Mass(), after.Mass());
+  }
+}
+
+// An edge of an opening and the body's face beside it (caps_on_two).
+struct Side {
+  TopoDS_Edge edge;     // the copy, oriented as the opening's wire runs
+  TopoDS_Edge original; // the body's edge
+  TopoDS_Face beside;   // the body's face at it that is not selected
+  Handle(Geom_Surface) surface;
+  TopLoc_Location location;
+};
+
+// The most the curve between two faces of the body that closes an opening
+// over both (caps_on_two) may lie off either of them (mm): the curve is the
+// body's own (an edge's, a surface's isoparametric line), off only by the
+// rounding of the surfaces built along it.
+constexpr double kDivideGap = 1.0e-3;
+
+// The curve between the two faces beside an opening (caps_on_two), from
+// the point p to the point q: in the body's coordinates, with its curves on
+// the two surfaces (a and b), its parameters at p and q and how far it lies
+// off the surfaces at most.
+struct Divide {
+  Handle(Geom_Curve) curve;
+  double at_p = 0.0;
+  double at_q = 0.0;
+  Handle(Geom2d_Curve) on_a;
+  Handle(Geom2d_Curve) on_b;
+  double gap = 0.0;
+  const char* from = "";
+};
+
+bool on_surface(const TopoDS_Shape& face, const Handle(Geom_Surface)& surface, const TopLoc_Location& location) {
+  TopLoc_Location at;
+  const Handle(Geom_Surface)& on = BRep_Tool::Surface(TopoDS::Face(face), at);
+  return on == surface && at.IsEqual(location);
+}
+
+// The point of a vertex of an opening's edge on the surface beside it, by
+// the body's curve of the edge on that surface (the copy has the body's
+// curve and parameters).
+std::optional<gp_Pnt2d> uv_at(const Side& side, const TopoDS_Vertex& vertex) {
+  double first = 0.0;
+  double last = 0.0;
+  const Handle(Geom2d_Curve) pcurve = BRep_Tool::CurveOnSurface(side.original, side.beside, first, last);
+  if (pcurve.IsNull()) {
+    return std::nullopt;
+  }
+  return pcurve->Value(BRep_Tool::Parameter(vertex, side.edge));
+}
+
+// A copy of the curve on the surface moved by whole periods of the surface
+// so that it passes `wanted` at `t` (the opening's own curves there).
+Handle(Geom2d_Curve) aligned(const Handle(Geom2d_Curve)& pcurve, double t, const gp_Pnt2d& wanted,
+                             const Handle(Geom_Surface)& surface) {
+  const gp_Pnt2d at = pcurve->Value(t);
+  double du = 0.0;
+  double dv = 0.0;
+  if (surface->IsUPeriodic()) {
+    du = std::round((wanted.X() - at.X()) / surface->UPeriod()) * surface->UPeriod();
+  }
+  if (surface->IsVPeriodic()) {
+    dv = std::round((wanted.Y() - at.Y()) / surface->VPeriod()) * surface->VPeriod();
+  }
+  const Handle(Geom2d_Curve) copy = Handle(Geom2d_Curve)::DownCast(pcurve->Copy());
+  if (du != 0.0 || dv != 0.0) {
+    copy->Translate(gp_Vec2d(du, dv));
+  }
+  return copy;
+}
+
+// The curve between the faces from the body's edge they still share beyond
+// the opening (a cut along part of their edge): the edge's curve through p
+// and q, between them where the edge is not.
+std::optional<Divide> divide_by_edge(const AncestorMap& owners, const Side& a, const Side& b, const gp_Pnt& p,
+                                     const gp_Pnt& q) {
+  for (int i = 1; i <= owners.Extent(); ++i) {
+    const NCollection_List<TopoDS_Shape>& faces = owners(i);
+    if (faces.Extent() != 2) {
+      continue;
+    }
+    TopoDS_Face on_a;
+    TopoDS_Face on_b;
+    if (on_surface(faces.First(), a.surface, a.location) && on_surface(faces.Last(), b.surface, b.location)) {
+      on_a = TopoDS::Face(faces.First());
+      on_b = TopoDS::Face(faces.Last());
+    } else if (on_surface(faces.Last(), a.surface, a.location) &&
+               on_surface(faces.First(), b.surface, b.location)) {
+      on_a = TopoDS::Face(faces.Last());
+      on_b = TopoDS::Face(faces.First());
+    } else {
+      continue;
+    }
+    const TopoDS_Edge& edge = TopoDS::Edge(owners.FindKey(i));
+    if (BRep_Tool::Degenerated(edge)) {
+      continue;
+    }
+    double first = 0.0;
+    double last = 0.0;
+    const Handle(Geom_Curve) curve = BRep_Tool::Curve(edge, first, last);
+    if (curve.IsNull()) {
+      continue;
+    }
+    GeomAPI_ProjectPointOnCurve to_p(p, curve);
+    GeomAPI_ProjectPointOnCurve to_q(q, curve);
+    if (to_p.NbPoints() == 0 || to_q.NbPoints() == 0) {
+      continue;
+    }
+    const double gap = std::max(to_p.LowerDistance(), to_q.LowerDistance());
+    double tp = to_p.LowerDistanceParameter();
+    double tq = to_q.LowerDistanceParameter();
+    if (gap > kDivideGap || std::abs(tp - tq) <= Precision::PConfusion()) {
+      continue;
+    }
+    // The part between p and q that the edge does not cover.
+    const auto overlaps = [&](double lo, double hi) {
+      if (curve->IsPeriodic()) {
+        const double mid = ElCLib::InPeriod(0.5 * (lo + hi), first, first + curve->Period());
+        return mid > first && mid < last;
+      }
+      return std::min(hi, last) - std::max(lo, first) > Precision::PConfusion();
+    };
+    if (overlaps(std::min(tp, tq), std::max(tp, tq))) {
+      if (!curve->IsPeriodic()) {
+        continue;
+      }
+      if (tp < tq) {
+        tp += curve->Period();
+      } else {
+        tq += curve->Period();
+      }
+      if (overlaps(std::min(tp, tq), std::max(tp, tq))) {
+        continue;
+      }
+    }
+    double from = 0.0;
+    double to = 0.0;
+    const Handle(Geom2d_Curve) pa = BRep_Tool::CurveOnSurface(edge, on_a, from, to);
+    const Handle(Geom2d_Curve) pb = BRep_Tool::CurveOnSurface(edge, on_b, from, to);
+    if (pa.IsNull() || pb.IsNull()) {
+      continue;
+    }
+    Divide divide;
+    // Copies: the body's geometry is not shared with the tool.
+    divide.curve = Handle(Geom_Curve)::DownCast(curve->Copy());
+    divide.at_p = tp;
+    divide.at_q = tq;
+    divide.on_a = pa;
+    divide.on_b = pb;
+    divide.gap = gap;
+    divide.from = "the faces' edge beyond the opening";
+    return divide;
+  }
+  return std::nullopt;
+}
+
+// The curve between the faces as an isoparametric line of the surface of
+// `on` through p and q (its parameters there `uv_p` and `uv_q`) that lies on
+// the surface of `other` (mitcad#4476: a swept face whose first section is
+// its edge with a flat face, where a cut along that edge left nothing of
+// it). `on_is_a` says which of the two is a.
+std::optional<Divide> divide_by_iso(const Side& on, const gp_Pnt2d& uv_p, const gp_Pnt2d& uv_q, const Side& other,
+                                    const gp_Pnt& p, const gp_Pnt& q, bool on_is_a) {
+  const Handle(Geom_Surface) surface = BRep_Tool::Surface(on.beside);
+  if (surface.IsNull()) {
+    return std::nullopt;
+  }
+  const GeomAdaptor_Surface adaptor(surface);
+  Handle(Geom_Curve) iso;
+  Handle(Geom2d_Curve) line;
+  double tp = 0.0;
+  double tq = 0.0;
+  if (std::abs(uv_p.X() - uv_q.X()) <= adaptor.UResolution(kDivideGap)) {
+    const double u = 0.5 * (uv_p.X() + uv_q.X());
+    iso = surface->UIso(u);
+    line = new Geom2d_Line(gp_Pnt2d(u, 0.0), gp_Dir2d(0.0, 1.0));
+    tp = uv_p.Y();
+    tq = uv_q.Y();
+  } else if (std::abs(uv_p.Y() - uv_q.Y()) <= adaptor.VResolution(kDivideGap)) {
+    const double v = 0.5 * (uv_p.Y() + uv_q.Y());
+    iso = surface->VIso(v);
+    line = new Geom2d_Line(gp_Pnt2d(0.0, v), gp_Dir2d(1.0, 0.0));
+    tp = uv_p.X();
+    tq = uv_q.X();
+  } else {
+    return std::nullopt;
+  }
+  if (iso.IsNull() || std::abs(tp - tq) <= Precision::PConfusion()) {
+    return std::nullopt;
+  }
+  double gap = std::max(iso->Value(tp).Distance(p), iso->Value(tq).Distance(q));
+  if (gap > kDivideGap) {
+    return std::nullopt;
+  }
+  const Handle(Geom_Surface) beyond = BRep_Tool::Surface(other.beside);
+  ShapeAnalysis_Surface analysis(beyond);
+  constexpr int kSamples = 32;
+  for (int k = 0; k <= kSamples; ++k) {
+    analysis.ValueOfUV(iso->Value(tp + (tq - tp) * k / kSamples), kDivideGap);
+    gap = std::max(gap, analysis.Gap());
+    if (gap > kDivideGap) {
+      return std::nullopt;
+    }
+  }
+  Handle(Geom2d_Curve) across;
+  if (const std::optional<gp_Pln> plane = plane_of(other.beside)) {
+    across = GeomAPI::To2d(iso, *plane);
+  } else {
+    double reached = kDivideGap;
+    across = GeomProjLib::Curve2d(iso, std::min(tp, tq), std::max(tp, tq), beyond, reached);
+  }
+  if (across.IsNull()) {
+    return std::nullopt;
+  }
+  Divide divide;
+  divide.curve = iso;
+  divide.at_p = tp;
+  divide.at_q = tq;
+  divide.on_a = on_is_a ? line : across;
+  divide.on_b = on_is_a ? across : line;
+  divide.gap = gap;
+  divide.from = on_is_a ? "an isoparametric line of the first face" : "an isoparametric line of the second face";
+  return divide;
+}
+
+// The caps across an opening that runs over two faces of the body
+// (mitcad#4476: a cut along the edge between a flat face and a swept face
+// that is tangent to it where the cut ends): the parts of the two faces'
+// surfaces that the opening bounds, as the body held them before the faces
+// were cut into it, meeting along the curve between the two faces: the
+// body's edge between them where some of it is left beyond the opening, or
+// an isoparametric line of one surface that lies on the other. The opening
+// must run over the one face from p to q and over the other back to p.
+// Empty when it runs over more faces or over those more than once, when no
+// such curve is found, or when a cap is not valid; the faces' removal
+// (tool_by_removal) then closes it.
+std::optional<std::vector<TopoDS_Face>> caps_on_two(const TopoDS_Wire& wire, const EdgeMap& original_of,
+                                                    const AncestorMap& owners, const ShapeSet& selected,
+                                                    const Shape& body) {
+  std::vector<Side> sides;
+  for (BRepTools_WireExplorer it(wire); it.More(); it.Next()) {
+    Side side;
+    side.edge = it.Current();
+    const TopoDS_Shape* original = original_of.Seek(side.edge);
+    if (original == nullptr || !owners.Contains(*original)) {
+      return std::nullopt;
+    }
+    side.original = TopoDS::Edge(*original);
+    for (NCollection_List<TopoDS_Shape>::Iterator face(owners.FindFromKey(*original)); face.More();
+         face.Next()) {
+      if (!selected.Contains(face.Value())) {
+        side.beside = TopoDS::Face(face.Value());
+        break;
+      }
+    }
+    if (side.beside.IsNull() || BRep_Tool::IsClosed(side.original, side.beside)) {
+      return std::nullopt;
+    }
+    side.surface = BRep_Tool::Surface(side.beside, side.location);
+    trace_face_tool("opening edge %s beside [%s] (surface type %d)", ends_of(side.edge).c_str(),
+                    names_of(body, side.beside).c_str(),
+                    static_cast<int>(BRepAdaptor_Surface(side.beside, false).GetType()));
+    sides.push_back(side);
+  }
+  int edges = 0;
+  for (TopExp_Explorer it(wire, TopAbs_EDGE); it.More(); it.Next()) {
+    ++edges;
+  }
+  const std::size_t n = sides.size();
+  if (n < 2 || static_cast<int>(n) != edges) {
+    trace_face_tool("the opening's %d edges are not one chain", edges);
+    return std::nullopt;
+  }
+  const auto same = [](const Side& x, const Side& y) {
+    return x.surface == y.surface && x.location.IsEqual(y.location);
+  };
+  // The first edge on the first surface, and the first on the second.
+  std::size_t start = n;
+  for (std::size_t k = 0; k < n; ++k) {
+    if (!same(sides[k], sides[(k + n - 1) % n])) {
+      start = k;
+      break;
+    }
+  }
+  if (start == n) {
+    return std::nullopt;
+  }
+  std::rotate(sides.begin(), sides.begin() + static_cast<std::ptrdiff_t>(start), sides.end());
+  std::size_t split = 0;
+  for (std::size_t k = 1; k < n; ++k) {
+    if (!same(sides[k], sides[k - 1])) {
+      if (split != 0) {
+        trace_face_tool("the opening runs over more than two faces of the body, or over one twice");
+        return std::nullopt;
+      }
+      split = k;
+    }
+  }
+  if (split == 0) {
+    return std::nullopt;
+  }
+  const Side& first_a = sides.front();
+  const Side& last_a = sides[split - 1];
+  const Side& first_b = sides[split];
+  const Side& last_b = sides.back();
+  const TopoDS_Vertex p = TopExp::FirstVertex(first_a.edge, true);
+  const TopoDS_Vertex q = TopExp::LastVertex(last_a.edge, true);
+  if (p.IsNull() || q.IsNull() || p.IsSame(q) || !q.IsSame(TopExp::FirstVertex(first_b.edge, true)) ||
+      !p.IsSame(TopExp::LastVertex(last_b.edge, true))) {
+    trace_face_tool("the opening's runs over the two faces do not meet at two points");
+    return std::nullopt;
+  }
+  const std::optional<gp_Pnt2d> a_p = uv_at(first_a, p);
+  const std::optional<gp_Pnt2d> a_q = uv_at(last_a, q);
+  const std::optional<gp_Pnt2d> b_q = uv_at(first_b, q);
+  const std::optional<gp_Pnt2d> b_p = uv_at(last_b, p);
+  if (!a_p || !a_q || !b_q || !b_p) {
+    return std::nullopt;
+  }
+  const gp_Pnt pp = BRep_Tool::Pnt(p);
+  const gp_Pnt pq = BRep_Tool::Pnt(q);
+  trace_face_tool("the opening runs over [%s] from (%.6f %.6f %.6f) to (%.6f %.6f %.6f) and back over [%s]",
+                  names_of(body, first_a.beside).c_str(), pp.X(), pp.Y(), pp.Z(), pq.X(), pq.Y(), pq.Z(),
+                  names_of(body, first_b.beside).c_str());
+  std::optional<Divide> divide = divide_by_edge(owners, first_a, first_b, pp, pq);
+  if (!divide) {
+    divide = divide_by_iso(first_b, *b_p, *b_q, first_a, pp, pq, false);
+  }
+  if (!divide) {
+    divide = divide_by_iso(first_a, *a_p, *a_q, first_b, pp, pq, true);
+  }
+  if (!divide) {
+    trace_face_tool("no curve of the body between the two faces from the one point to the other");
+    return std::nullopt;
+  }
+  trace_face_tool("the curve between the two faces: %s, %.3g mm off them at most", divide->from, divide->gap);
+  divide->on_a = aligned(divide->on_a, divide->at_p, *a_p, BRep_Tool::Surface(first_a.beside));
+  divide->on_b = aligned(divide->on_b, divide->at_p, *b_p, BRep_Tool::Surface(first_b.beside));
+
+  BRep_Builder builder;
+  const double tolerance = std::max(kTolerance, 1.01 * divide->gap);
+  const bool p_first = divide->at_p < divide->at_q;
+  const double lo = std::min(divide->at_p, divide->at_q);
+  const double hi = std::max(divide->at_p, divide->at_q);
+  const TopoDS_Vertex& from = p_first ? p : q;
+  const TopoDS_Vertex& to = p_first ? q : p;
+  TopoDS_Edge divider;
+  builder.MakeEdge(divider, divide->curve, tolerance);
+  builder.Add(divider, from.Oriented(TopAbs_FORWARD));
+  builder.Add(divider, to.Oriented(TopAbs_REVERSED));
+  TopoDS_Face cap_a;
+  builder.MakeFace(cap_a, first_a.surface, first_a.location, kTolerance);
+  TopoDS_Face cap_b;
+  builder.MakeFace(cap_b, first_b.surface, first_b.location, kTolerance);
+  // The opening's edges on the caps as on the body's faces beside them;
+  // only the copies are changed.
+  for (std::size_t k = 0; k < n; ++k) {
+    double first = 0.0;
+    double last = 0.0;
+    const Handle(Geom2d_Curve) pcurve = BRep_Tool::CurveOnSurface(sides[k].original, sides[k].beside, first, last);
+    if (pcurve.IsNull()) {
+      return std::nullopt;
+    }
+    builder.UpdateEdge(sides[k].edge, pcurve, k < split ? cap_a : cap_b,
+                       std::max(kTolerance, BRep_Tool::Tolerance(sides[k].edge)));
+  }
+  builder.UpdateEdge(divider, divide->on_a, cap_a, tolerance);
+  builder.UpdateEdge(divider, divide->on_b, cap_b, tolerance);
+  builder.Range(divider, lo, hi);
+  builder.UpdateVertex(from, lo, divider,
+                       std::max(BRep_Tool::Tolerance(from), 1.01 * divide->curve->Value(lo).Distance(BRep_Tool::Pnt(from))));
+  builder.UpdateVertex(to, hi, divider,
+                       std::max(BRep_Tool::Tolerance(to), 1.01 * divide->curve->Value(hi).Distance(BRep_Tool::Pnt(to))));
+  builder.SameParameter(divider, false);
+  BRepLib::SameParameter(divider, tolerance);
+  if (!BRep_Tool::SameParameter(divider)) {
+    trace_face_tool("the curve between the two faces does not run as its curves on them");
+    return std::nullopt;
+  }
+  // Each cap: its run of the opening and the curve back, the face on the
+  // side of the loop that is finite.
+  const auto finish = [&](const TopoDS_Face& cap, std::size_t begin, std::size_t end,
+                          bool forward) -> std::optional<TopoDS_Face> {
+    TopoDS_Wire loop;
+    builder.MakeWire(loop);
+    for (std::size_t k = begin; k < end; ++k) {
+      builder.Add(loop, sides[k].edge);
+    }
+    builder.Add(loop, forward ? divider : TopoDS::Edge(divider.Reversed()));
+    loop.Closed(true);
+    TopoDS_Face face = TopoDS::Face(cap.EmptyCopied());
+    builder.Add(face, loop);
+    BRepTopAdaptor_FClass2d classifier(face, kTolerance);
+    if (classifier.PerformInfinitePoint() == TopAbs_IN) {
+      face = TopoDS::Face(cap.EmptyCopied());
+      builder.Add(face, loop.Reversed());
+    }
+    if (!detail::is_valid(face)) {
+      return std::nullopt;
+    }
+    return face;
+  };
+  // The opening runs over a from p to q, the curve back from q to p.
+  const std::optional<TopoDS_Face> on_a = finish(cap_a, 0, split, !p_first);
+  const std::optional<TopoDS_Face> on_b = finish(cap_b, split, n, p_first);
+  if (!on_a || !on_b) {
+    trace_face_tool("a cap on the two faces is not valid");
+    return std::nullopt;
+  }
+  trace_face_tool("closed by caps on the two faces");
+  return std::vector<TopoDS_Face>{*on_a, *on_b};
+}
+
+double volume_of(const TopoDS_Shape& shape) {
+  GProp_GProps props;
+  BRepGProp::VolumeProperties(shape, props);
+  return props.Mass();
+}
+
+// What Pattern Type Faces copies and what copies the rest, the end of the
+// refusals of faces that bound no pocket or boss the body closes
+// (mitcad#4409: the reporter got only the kernel's terms, with neither).
+constexpr const char* kFacesAdvice =
+    "Pattern Type Faces copies the faces of a pocket or a boss; to copy another part of a "
+    "body's shape, use Pattern Type Features, or Pattern Type Bodies with Operation Join where the "
+    "command has it";
+
+// The tool of faces whose openings no one surface of the body closes
+// (mitcad#3002: the three walls of a notch in the side of a ring, open over
+// its top, its bottom and its round side): the body with the faces removed,
+// its neighbouring faces extended over the gap as Delete Face extends them,
+// less the body (the empty space of a pocket), or the body less that (the
+// material of a boss). The faces keep their names. Throws when the
+// neighbours do not close the gap: faces of the body's outside (nothing
+// beside them closes it), or neighbours whose extensions do not cross (the
+// kernel's removal needs neighbours that intersect; tangent ones do not,
+// mitcad#4409; an opening over two of them is closed by caps_on_two
+// before, mitcad#4476), with what Pattern Type Faces copies and what to
+// use else.
+FaceTool tool_by_removal(const Shape& body, const std::vector<int>& indices) {
+  BRepAlgoAPI_Defeaturing removal;
+  removal.SetShape(body.occt());
+  for (int f : indices) {
+    removal.AddFaceToRemove(body.face(f));
+  }
+  removal.SetRunParallel(false);
+  removal.SetToFillHistory(false);
+  detail::build(removal);
+  if (!removal.IsDone() || removal.HasErrors() ||
+      removal.HasWarning(STANDARD_TYPE(BOPAlgo_AlertUnableToRemoveTheFeature))) {
+    throw std::invalid_argument(std::string("the selected faces cannot be closed into a solid: the "
+                                            "body's faces around them do not meet over them. ") +
+                                kFacesAdvice);
+  }
+  const TopoDS_Shape filled = removal.Shape();
+  const double before = volume_of(body.occt());
+  const double after = volume_of(filled);
+  FaceTool result;
+  // A pocket filled adds material; a boss taken away removes it.
+  result.material = after < before;
+  if (std::abs(after - before) <= kTolerance * std::max(1.0, before)) {
+    throw std::invalid_argument(std::string("the faces bound no pocket and no boss of the body. ") +
+                                kFacesAdvice);
+  }
+  BRepAlgoAPI_Cut cut;
+  NCollection_List<TopoDS_Shape> arguments;
+  arguments.Append(result.material ? body.occt() : filled);
+  NCollection_List<TopoDS_Shape> tools;
+  tools.Append(result.material ? filled : body.occt());
+  cut.SetArguments(arguments);
+  cut.SetTools(tools);
+  cut.SetNonDestructive(true);
+  detail::build(cut);
+  if (!cut.IsDone() || cut.HasErrors()) {
+    throw std::runtime_error("the solid of the faces could not be made");
+  }
+  detail::FaceNamer namer(cut.Shape());
+  for (int f : indices) {
+    const TopoDS_Face& face = body.face(f);
+    std::vector<TopoDS_Shape> images;
+    for (NCollection_List<TopoDS_Shape>::Iterator image(cut.Modified(face)); image.More();
+         image.Next()) {
+      images.push_back(image.Value());
+    }
+    if (images.empty() && !cut.IsDeleted(face)) {
+      images.push_back(face);
+    }
+    for (const TopoDS_Shape& image : images) {
+      for (const std::string& name : body.face_names(f)) {
+        namer.add(image, name);
+      }
+    }
+  }
+  namer.finish();
+  detail::require_valid(namer.result(), "the solid of the faces");
+  result.tool = namer.shape();
+  return result;
+}
+
+// Whether a union of the shapes lost material they hold (mitcad#1273): it
+// has no solid where they have some, or holds less volume than the largest
+// of them by more than 1e-6 of the larger of 1 and that volume. A union
+// never does. OCCT's exact union of a nut lying inside a threaded carriage,
+// whose bore's seam and chamfer circle pass a few micrometres from the
+// vertices of the carriage's thread, split a face of the carriage with
+// edges left over and came out empty: its result checks as valid (it has
+// nothing to check). The volumes are measured only for a union OCCT warned
+// about (lost). And whether a union holds each of the shapes, warned or not
+// (missing, mitcad#2053): a union that held more than the largest of them
+// dropped 24 of 31 bodies.
+class MaterialCheck {
+public:
+  explicit MaterialCheck(const std::vector<const Shape*>& shapes) : m_shapes(shapes) {
+    for (const Shape* shape : shapes) {
+      m_solids = m_solids || TopExp_Explorer(shape->occt(), TopAbs_SOLID).More();
+    }
+  }
+
+  // No solid where the shapes have some.
+  bool empty(const TopoDS_Shape& result) const {
+    return m_solids && !TopExp_Explorer(result, TopAbs_SOLID).More();
+  }
+
+  // Empty, or less volume than the largest shape.
+  bool lost(const TopoDS_Shape& result) const {
+    if (!m_solids) {
+      return false;
+    }
+    if (empty(result)) {
+      return true;
+    }
+    if (m_largest < 0.0) {
+      m_largest = 0.0;
+      for (const Shape* shape : m_shapes) {
+        m_largest = std::max(m_largest, volume(*shape));
+      }
+    }
+    const double held = analysis::volume_properties(result).Mass();
+    return held < m_largest - 1.0e-6 * std::max(1.0, m_largest);
+  }
+
+  // The shapes (indices, in order) of which a solid lies outside the
+  // result (detail::missing_inputs), within `tolerance`; the points inside
+  // them found once, when first asked.
+  std::vector<std::size_t> missing(const TopoDS_Shape& result, double tolerance) const {
+    if (!m_solids) {
+      return {};
+    }
+    if (!m_points) {
+      m_points = detail::points_inside(m_shapes);
+    }
+    return detail::missing_inputs(result, *m_points, tolerance);
+  }
+
+private:
+  const std::vector<const Shape*>& m_shapes;
+  bool m_solids = false;
+  mutable double m_largest = -1.0;
+  mutable std::optional<std::vector<detail::InsidePoints>> m_points;
+};
+
+// The shape, marked as found valid by OCCT's checker (Shape::checked_valid):
+// a union checks its result, and the operations on it then check only
+// what they change (mitcad#1278).
+ShapePtr checked(ShapePtr shape) {
+  shape->set_checked_valid(true);
+  return shape;
+}
+
+// Whether a face of the shape lies on a free-form surface (not a plane,
+// cylinder, cone, sphere or torus): a B-spline, a swept surface, an offset.
+bool free_form(const Shape& shape) {
+  for (int i = 0; i < shape.face_count(); ++i) {
+    switch (BRepAdaptor_Surface(shape.face(i), false).GetType()) {
+    case GeomAbs_Plane:
+    case GeomAbs_Cylinder:
+    case GeomAbs_Cone:
+    case GeomAbs_Sphere:
+    case GeomAbs_Torus:
+      break;
+    default:
+      return true;
+    }
+  }
+  return false;
+}
+
+// How a union starts (united): with the near misses between its shapes
+// united first (detail::near_misses) when it has enough shapes, or with the
+// exact union of all (a union whose near misses are united already).
+enum class Start { probe, exact };
+
+ShapePtr united(const std::vector<const Shape*>& shapes, double within, Start start = Start::probe);
+
+// (mitcad#4219) A union that lost material, with the shapes it lost (those
+// of the shapes it was given of which it holds no solid, detail::
+// missing_inputs) where it knows them: none where it came out empty or
+// only held less volume than the largest of them. unite() names them in
+// its error (detail::lost_inputs_error), so that a Combine's message can
+// say which body it could not join: "the union lost material of the
+// shapes it joins" alone did not tell a reporter which of the bodies to
+// move.
+class LostMaterial : public std::runtime_error {
+public:
+  LostMaterial(const char* message, std::vector<const Shape*> lost)
+      : std::runtime_error(message), m_lost(std::move(lost)) {}
+
+  const std::vector<const Shape*>& lost() const { return m_lost; }
+
+private:
+  std::vector<const Shape*> m_lost;
+};
+
+constexpr const char* kLostMaterial = "the union lost material of the shapes it joins";
+
+// The shapes of `shapes` at the indices `indices`.
+std::vector<const Shape*> shapes_at(const std::vector<const Shape*>& shapes, const std::vector<std::size_t>& indices) {
+  std::vector<const Shape*> out;
+  for (const std::size_t i : indices) {
+    if (i < shapes.size()) {
+      out.push_back(shapes[i]);
+    }
+  }
+  return out;
+}
+
+// The union of `next` (united), some of which are unions of others made on
+// the way (`made_of`: each such union with the shapes it was made of): a
+// union that lost one of those lost the shapes it was made of (mitcad#4219),
+// so that the shapes it names are the caller's.
+ShapePtr united_of(const std::vector<const Shape*>& next,
+                   const std::vector<std::pair<const Shape*, std::vector<const Shape*>>>& made_of, double within,
+                   Start start) {
+  try {
+    return united(next, within, start);
+  } catch (const LostMaterial& failure) {
+    std::vector<const Shape*> lost;
+    for (const Shape* shape : failure.lost()) {
+      const auto made = std::find_if(made_of.begin(), made_of.end(),
+                                     [shape](const auto& entry) { return entry.first == shape; });
+      if (made == made_of.end()) {
+        lost.push_back(shape);
+      } else {
+        lost.insert(lost.end(), made->second.begin(), made->second.end());
+      }
+    }
+    throw LostMaterial(failure.what(), std::move(lost));
+  }
+}
+
+ShapePtr united(const std::vector<const Shape*>& shapes, double within, Start start) {
+  if (shapes.size() == 1) {
+    return std::make_shared<Shape>(*shapes.front());
+  }
+  // Shapes whose boxes meet, directly or through others, are united group
+  // by group, the groups beside each other, and put together without a
+  // boolean operation (union_groups.hpp, mitcad#1273). A pattern's copies
+  // are mostly apart: fusing 90 of them took most of a minute; one union of
+  // a machine's 257 bodies at once took most of a minute and 12.7 GB. Boxes
+  // within the tolerance of a union within one meet (its fuzzy value may
+  // join them).
+  const std::vector<std::vector<std::size_t>> groups =
+      detail::box_groups(shapes, std::max(kTolerance, within));
+  if (groups.size() > 1) {
+    return detail::grouped_union(shapes, groups,
+                                 [within](const std::vector<const Shape*>& group) { return united(group, within); });
+  }
+  // (mitcad#400) The shapes of elementary faces are joined first, and the
+  // shapes with free-form faces then with their union. OCCT's union
+  // intersects every pair of faces that meet; a sketch's lines split a
+  // slab's rim and a tread's sides into many faces, which the face merge
+  // after the union makes one again. Joined in one go, each of those pieces
+  // met a helical stringer's faces on the same cylinder: a free-form face
+  // against a cylinder it lies on is the costliest pair, walked over the
+  // whole of both, and the merge after it broke the result, which was then
+  // joined again without it (a spiral stair's 40 treads and two stringers:
+  // 10 s on 16 cores, 72 s on fewer, 2292 faces). Joined first, the
+  // treads' merged faces meet the stringers once each. Only a few shapes
+  // with free-form faces among many (mitcad#1273): a machine's 257 bodies,
+  // 30 of them with threads and other free-form faces, each meeting a few
+  // others, took two unions of most of the bodies so, and a fault between
+  // a body joined first and one joined after could be mended only in the
+  // union of all.
+  std::vector<const Shape*> elementary;
+  std::vector<const Shape*> rest;
+  for (const Shape* shape : shapes) {
+    (free_form(*shape) ? rest : elementary).push_back(shape);
+  }
+  if (elementary.size() > 1 && !rest.empty() && rest.size() <= kFewFreeForm) {
+    const ShapePtr first = united(elementary, within);
+    rest.insert(rest.begin(), first.get());
+    return united_of(rest, {{first.get(), elementary}}, within, Start::probe);
+  }
+  // (mitcad#1278) Shapes that meet only within micrometres, a vertex of
+  // one near a face of the other but not on it (detail::near_misses: two
+  // copies of a plate whose side walls lie 1e-4 mm apart, a nut inside a
+  // threaded carriage whose thread's vertices lie micrometres from the
+  // nut's bore), are where OCCT's exact union goes wrong. Before the union
+  // of many, such pairs, and those linked through each other, are united
+  // first, each such union beside the others and finding its own fuzzy
+  // value where its exact one is wrong (below); the union of all is then
+  // made once, with them in their places. Found only in the union of all,
+  // such places took a second union of all (below): a machine's 257
+  // bodies, 105 places in 18 of them, two unions of some 10 s each. Pairs
+  // whose boxes do not meet have no such place.
+  if (start == Start::probe && shapes.size() >= kProbeFrom) {
+    const std::vector<std::pair<std::size_t, std::size_t>> pairs =
+        detail::box_pairs(shapes, std::max(kTolerance, within));
+    const std::vector<char> missed = detail::near_misses(shapes, pairs, detail::kUnusedReach);
+    std::vector<std::pair<std::size_t, std::size_t>> links;
+    for (std::size_t k = 0; k < pairs.size(); ++k) {
+      if (missed[k] != 0) {
+        links.push_back(pairs[k]);
+      }
+    }
+    std::vector<std::vector<std::size_t>> spots;
+    for (std::vector<std::size_t>& group : detail::linked_groups(shapes.size(), links)) {
+      if (group.size() > 1) {
+        spots.push_back(std::move(group));
+      }
+    }
+    if (!spots.empty() && spots.front().size() < shapes.size()) {
+      std::vector<ShapePtr> mended(spots.size());
+      detail::parallel_jobs(spots.size(), [&](std::size_t k) {
+        std::vector<const Shape*> members;
+        for (const std::size_t i : spots[k]) {
+          members.push_back(shapes[i]);
+        }
+        mended[k] = united(members, within, Start::exact);
+      });
+      // The shapes in their order, each spot's union in the place of its
+      // first shape.
+      std::vector<std::size_t> spot_of(shapes.size(), spots.size());
+      for (std::size_t k = 0; k < spots.size(); ++k) {
+        for (const std::size_t i : spots[k]) {
+          spot_of[i] = k;
+        }
+      }
+      std::vector<const Shape*> next;
+      std::vector<std::pair<const Shape*, std::vector<const Shape*>>> made_of;
+      for (std::size_t i = 0; i < shapes.size(); ++i) {
+        const std::size_t k = spot_of[i];
+        if (k == spots.size()) {
+          next.push_back(shapes[i]);
+        } else if (spots[k].front() == i) {
+          next.push_back(mended[k].get());
+          made_of.emplace_back(mended[k].get(), shapes_at(shapes, spots[k]));
+        }
+      }
+      return united_of(next, made_of, within, Start::exact);
+    }
+  }
+  // The union, whether OCCT left edges or faces of it unused (a face it
+  // could not rebuild of its pieces, faces it could not make a solid of:
+  // such a union lacks what those built) and the boxes of those, and
+  // whether it has no solid where the shapes have some. `merged` is the
+  // union with its faces merged, `plain` as OCCT's union left them (the
+  // merge works on copies of what it changes, SetSafeInputMode, so the
+  // union it starts from stays as it was). `missing`: the shapes (indices)
+  // of which a solid lies outside OCCT's union (MaterialCheck::missing,
+  // mitcad#2053), looked for in every union that is not empty or, without
+  // `whole`, left pieces unused. Without `whole`, a union OCCT left pieces
+  // of unused, an empty one, or one that misses a shape, is not named (it
+  // is not used). `kept`: the faces of the copies of the shapes the union
+  // was made of, which the union and its merge keep as they were where
+  // they change nothing on them (mitcad#3825, joined below).
+  struct Fused {
+    std::optional<detail::FaceNamer> merged;
+    std::optional<detail::FaceNamer> plain;
+    bool dropped = false;
+    bool empty = false;
+    bool warned = false; // any warning of OCCT's
+    std::vector<Bnd_Box> unused;
+    std::vector<std::size_t> missing;
+    double tolerance = kTolerance; // of the checks of what it holds
+    ShapeMap kept;
+  };
+  const MaterialCheck material(shapes);
+  const auto fused = [&](double fuzzy, bool whole) {
+    // On a copy of the shapes, as a boolean operation (boolean.cpp): the
+    // face merge writes into the sub-shapes the union kept.
+    std::vector<TopoDS_Shape> inputs;
+    for (const Shape* shape : shapes) {
+      inputs.push_back(shape->occt());
+    }
+    const detail::InputCopy copy(inputs);
+    BRepAlgoAPI_Fuse fuse;
+    NCollection_List<TopoDS_Shape> arguments;
+    arguments.Append(copy.shape(0));
+    NCollection_List<TopoDS_Shape> tools;
+    for (std::size_t i = 1; i < shapes.size(); ++i) {
+      tools.Append(copy.shape(i));
+    }
+    fuse.SetArguments(arguments);
+    fuse.SetTools(tools);
+    fuse.SetNonDestructive(true);
+    // On all cores, as the booleans (boolean.cpp): the union of a part
+    // with a thread insert whose faces run 25 turns took 20 s on one
+    // (mitcad#235).
+    fuse.SetRunParallel(true);
+    if (fuzzy > 0.0) {
+      fuse.SetFuzzyValue(fuzzy);
+    }
+    detail::build(fuse);
+    if (!fuse.IsDone() || fuse.HasErrors()) {
+      throw std::runtime_error("the union failed");
+    }
+    Fused out;
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+      TopExp::MapShapes(copy.shape(i), TopAbs_FACE, out.kept);
+    }
+    out.warned = fuse.HasWarnings();
+    out.empty = material.empty(fuse.Shape());
+    // Where the unused pieces are: the edges an alert lists beside its
+    // face, else what it lists. Sub-shapes of one shape that the union's
+    // tolerances made meet (an acquired self-intersection) are such a
+    // place too: a threaded carriage and a mount whose stud stands in the
+    // thread's hole, coaxial with it, came out of the exact union as two
+    // solids, OCCT warning only of that.
+    for (const occ::handle<Message_Alert>& alert : fuse.GetReport()->GetAlerts(Message_Warning)) {
+      if (!detail::leaves_pieces_unused(alert)) {
+        continue;
+      }
+      out.dropped = true;
+      const occ::handle<TopoDS_AlertWithShape> with = occ::down_cast<TopoDS_AlertWithShape>(alert);
+      Bnd_Box box;
+      if (!with.IsNull() && !with->GetShape().IsNull()) {
+        for (TopoDS_Iterator it(with->GetShape()); it.More(); it.Next()) {
+          if (it.Value().ShapeType() != TopAbs_FACE) {
+            BRepBndLib::Add(it.Value(), box);
+          }
+        }
+        if (box.IsVoid()) {
+          BRepBndLib::Add(with->GetShape(), box);
+        }
+      }
+      out.unused.push_back(box);
+    }
+    if (!whole && (out.dropped || out.empty)) {
+      return out;
+    }
+    // Every shape in the union, warned or not (mitcad#2053); a fuzzy union
+    // may move faces by its fuzzy value.
+    out.tolerance = std::max(kTolerance, fuzzy);
+    if (!out.empty) {
+      out.missing = material.missing(fuse.Shape(), out.tolerance);
+    }
+    if (!whole && !out.missing.empty()) {
+      return out;
+    }
+    const auto named = [&] {
+      detail::FaceNamer namer(fuse.Shape());
+      for (const Shape* shape : shapes) {
+        namer.carry(fuse, *shape, copy);
+      }
+      namer.finish();
+      return namer;
+    };
+    out.plain.emplace(named());
+    fuse.SimplifyResult();
+    out.merged.emplace(named());
+    return out;
+  };
+  // Whether the union with its faces merged still holds every shape
+  // (mitcad#2053): the merge rebuilds faces and solids.
+  const auto merged_holds = [&](const Fused& candidate) {
+    return material.missing(candidate.merged->result(), candidate.tolerance).empty();
+  };
+  // The union to take of a candidate: nothing left unused, a solid where
+  // the shapes have one, every shape in it, and valid; its faces merged,
+  // else as OCCT's union left them where the merge breaks it (as a boolean
+  // operation's, boolean.cpp).
+  const auto sound = [&](const Fused& candidate) -> const detail::FaceNamer* {
+    if (candidate.dropped || candidate.empty || !candidate.missing.empty() || !candidate.merged) {
+      return nullptr;
+    }
+    const detail::FaceNamer* taken = &*candidate.merged;
+    if (!detail::is_valid(taken->result()) || !merged_holds(candidate)) {
+      taken = &*candidate.plain;
+      if (!detail::is_valid(taken->result())) {
+        return nullptr;
+      }
+    }
+    return taken;
+  };
+  const auto lost_in = [&](const Fused& candidate) {
+    return candidate.empty || !candidate.missing.empty() ||
+           (candidate.warned && candidate.plain && material.lost(candidate.plain->result()));
+  };
+  // (mitcad#3825) The union taken of a candidate with its faces that lie
+  // on one surface and meet along an edge joined into one face, keeping
+  // all their names, as a boolean operation's are (boolean.cpp,
+  // detail::join_same_surfaces). OCCT's merge (SimplifyResult) is exact:
+  // planes whose normals differ by more than about 1e-12 rad, or lie more
+  // than 1e-7 mm apart, it leaves apart, and where its merge breaks the
+  // union the union is taken as OCCT left it, every face split where the
+  // shapes met: a Combine Join of a reported stand with the mirrored
+  // extrusion that extends it showed a line across its flat face where the
+  // two met. Only the groups of such faces that hold a face the
+  // union made or changed are joined: faces it kept as its shapes had them
+  // stay so (detail::join_same_surfaces_near), as after a local cut. A
+  // group whose joined face would not be valid stays apart, said in an
+  // information of the result. Real creases (normals more than 1e-9 rad
+  // apart), steps and gaps stay.
+  const auto finished = [](const Fused& candidate, const detail::FaceNamer& taken) {
+    return detail::join_same_surfaces_near(checked(taken.shape()), candidate.kept);
+  };
+  Fused exact = fused(0.0, false);
+  if (const detail::FaceNamer* taken = sound(exact)) {
+    return finished(exact, *taken);
+  }
+  const bool wrong = exact.dropped || lost_in(exact);
+  // (mitcad#1273) A union whose pieces OCCT left unused, or that lost
+  // material, is wrong whatever the tolerance: OCCT's exact union of
+  // shapes that meet only within micrometres (two copies of a plate whose
+  // side walls lie 1e-4 mm apart; a nut inside a threaded carriage, its
+  // bore's seam micrometres from the vertices of the thread's faces)
+  // splits their faces with edges left over. Where the unused pieces lie,
+  // the shapes whose boxes reach them are united first, group by group of
+  // meeting boxes, each such union finding its own fuzzy value (below);
+  // the union of all is then made again with those unions in their
+  // places, exactly. So the fuzzy value stays where it is needed, and the
+  // union of all is made twice, not once for every fuzzy value tried; a
+  // union of many whose near misses (above) were the wrong places is made
+  // once.
+  if (wrong && !exact.unused.empty() && shapes.size() > 2) {
+    std::vector<const Shape*> reaching;
+    std::vector<const Shape*> others;
+    for (const Shape* shape : shapes) {
+      Bnd_Box box;
+      BRepBndLib::Add(shape->occt(), box);
+      box.Enlarge(detail::kUnusedReach);
+      bool reaches = false;
+      for (const Bnd_Box& place : exact.unused) {
+        reaches = reaches || (!place.IsVoid() && !box.IsOut(place));
+      }
+      (reaches ? reaching : others).push_back(shape);
+    }
+    if (reaching.size() > 1 && reaching.size() < shapes.size()) {
+      std::vector<const Shape*> next = others;
+      std::vector<std::vector<std::size_t>> spots;
+      for (std::vector<std::size_t>& spot : detail::box_groups(reaching, detail::kUnusedReach)) {
+        if (spot.size() == 1) {
+          next.push_back(reaching[spot.front()]);
+        } else {
+          spots.push_back(std::move(spot));
+        }
+      }
+      // (The spots beside each other, mitcad#1278.)
+      std::vector<ShapePtr> repaired(spots.size());
+      detail::parallel_jobs(spots.size(), [&](std::size_t k) {
+        std::vector<const Shape*> members;
+        for (const std::size_t i : spots[k]) {
+          members.push_back(reaching[i]);
+        }
+        repaired[k] = united(members, within);
+      });
+      std::vector<std::pair<const Shape*, std::vector<const Shape*>>> made_of;
+      for (std::size_t k = 0; k < repaired.size(); ++k) {
+        next.push_back(repaired[k].get());
+        made_of.emplace_back(repaired[k].get(), shapes_at(reaching, spots[k]));
+      }
+      if (next.size() < shapes.size()) {
+        return united_of(next, made_of, within, Start::exact);
+      }
+    }
+  }
+  // (mitcad#2053) An exact union that misses shapes (a hub with 30 blades,
+  // triangles, rods and a ring kept the hub and the six blades on it,
+  // without a warning): the shapes it holds and the shapes it misses are
+  // united each on their own, beside each other, each such union checked
+  // and mended as this one, and the two unions then together, exactly.
+  // Null where that does not apply: a union of two that misses one goes on
+  // to the fuzzy values (below), and fails where none holds both.
+  const auto split = [&](const Fused& candidate) -> ShapePtr {
+    if (candidate.missing.empty() || candidate.missing.size() >= shapes.size() || shapes.size() <= 2) {
+      return nullptr;
+    }
+    std::vector<std::vector<const Shape*>> parts(2);
+    std::size_t next_missing = 0;
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+      const bool missed = next_missing < candidate.missing.size() && candidate.missing[next_missing] == i;
+      if (missed) {
+        ++next_missing;
+      }
+      parts[missed ? 1 : 0].push_back(shapes[i]);
+    }
+    std::vector<ShapePtr> halves(parts.size());
+    detail::parallel_jobs(parts.size(), [&](std::size_t k) { halves[k] = united(parts[k], within); });
+    return united_of({halves[0].get(), halves[1].get()},
+                     {{halves[0].get(), parts[0]}, {halves[1].get(), parts[1]}}, within, Start::exact);
+  };
+  // (mitcad#2053) A wrong union of shapes some of which lie wholly inside
+  // others (detail::contained_inputs) is made again of the others,
+  // exactly: their union is the union of all. A rod lying inside a body of
+  // the same rod with thin fins, two of them touching at their tips (an
+  // edge on four faces), gave OCCT's exact union nothing of either and of
+  // all they touch, without a warning (a reported design's 24 of 31
+  // bodies). Taken only where it holds every shape, those left out too.
+  // Where it fails, that is why the union fails (mitcad#2170): it is the
+  // union of all, and the mends below are tried on the union OCCT got
+  // wrong. Without it, the union of the 24 bodies the exact union of a
+  // reported design missed, five rods each lying wholly inside a finned
+  // rod of the others, failed as empty and was reported so, though the
+  // union of the 26 others was not empty but invalid.
+  std::exception_ptr without_inside;
+  if (wrong && shapes.size() > 1) {
+    const std::vector<std::size_t> inside = detail::contained_inputs(shapes);
+    if (!inside.empty() && inside.size() < shapes.size()) {
+      std::vector<const Shape*> outside;
+      std::size_t next_inside = 0;
+      for (std::size_t i = 0; i < shapes.size(); ++i) {
+        if (next_inside < inside.size() && inside[next_inside] == i) {
+          ++next_inside;
+        } else {
+          outside.push_back(shapes[i]);
+        }
+      }
+      try {
+        ShapePtr result = united(outside, within, Start::exact);
+        const std::vector<std::size_t> left = material.missing(result->occt(), std::max(kTolerance, within));
+        if (left.empty()) {
+          return result;
+        }
+        without_inside = std::make_exception_ptr(LostMaterial(kLostMaterial, shapes_at(shapes, left)));
+      } catch (const Cancelled&) {
+        throw;
+      } catch (...) {
+        throw_if_cancelled();
+        without_inside = std::current_exception();
+      }
+    }
+  }
+  try {
+    if (ShapePtr mended = split(exact)) {
+      return mended;
+    }
+    // (mitcad#397) Within the caller's tolerance: the smallest fuzzy value
+    // that gives a sound union (faces that lie on each other only within an
+    // importer's geometric tolerance); a wrong union tries fuzzy values from
+    // kUnusedStart up to kUnusedReach also without one.
+    if (wrong || within > 0.0) {
+      const double lowest = wrong ? detail::kUnusedStart : kFuzzyStart;
+      const double reach = std::max(within, wrong ? detail::kUnusedReach : kFuzzyStart);
+      std::vector<double> steps;
+      for (double decade = lowest; decade < reach; decade *= 10.0) {
+        steps.push_back(decade);
+        if (3.0 * decade < reach) {
+          steps.push_back(3.0 * decade);
+        }
+      }
+      steps.push_back(reach);
+      // An exact union that is only invalid takes, as before, the first
+      // valid one where no fuzzy value gives a sound one.
+      ShapePtr valid;
+      ShapeMap valid_kept;
+      for (const double step : steps) {
+        try {
+          const Fused fuzzy = fused(step, !wrong);
+          if (const detail::FaceNamer* taken = sound(fuzzy)) {
+            return finished(fuzzy, *taken);
+          }
+          if (!wrong && !valid && fuzzy.merged && fuzzy.missing.empty()) {
+            if (detail::is_valid(fuzzy.merged->result()) && merged_holds(fuzzy)) {
+              valid = checked(fuzzy.merged->shape());
+              valid_kept = fuzzy.kept;
+            } else if (detail::is_valid(fuzzy.plain->result())) {
+              valid = checked(fuzzy.plain->shape());
+              valid_kept = fuzzy.kept;
+            }
+          }
+        } catch (const Cancelled&) {
+          throw;
+        } catch (...) {
+          throw_if_cancelled();
+        }
+      }
+      if (valid) {
+        return detail::join_same_surfaces_near(valid, valid_kept);
+      }
+    }
+    // A union OCCT left pieces of unused that no fuzzy value mends stands
+    // as it was when it is valid and holds the shapes' material, as before;
+    // one that misses a shape is split as above (when OCCT also left pieces
+    // unused, what it misses is known only now), else fails (mitcad#2053).
+    if (!exact.plain && !lost_in(exact)) {
+      exact = fused(0.0, true);
+      if (ShapePtr mended = split(exact)) {
+        return mended;
+      }
+    }
+    if (lost_in(exact)) {
+      if (exact.empty) {
+        throw std::runtime_error("the union of the shapes gave an empty result");
+      }
+      // The shapes it misses (mitcad#4219); none known where only its
+      // volume fell short.
+      throw LostMaterial(kLostMaterial, shapes_at(shapes, exact.missing));
+    }
+    const detail::FaceNamer& taken =
+        detail::is_valid(exact.merged->result()) && merged_holds(exact) ? *exact.merged : *exact.plain;
+    detail::require_valid(taken.result(), "the union");
+    return finished(exact, taken);
+  } catch (const Cancelled&) {
+    throw;
+  } catch (...) {
+    if (!without_inside) {
+      throw;
+    }
+    throw_if_cancelled();
+    std::rethrow_exception(without_inside);
+  }
+}
+
+} // namespace
+
+ShapePtr unite(const std::vector<const Shape*>& shapes, double within) {
+  if (shapes.empty()) {
+    throw std::invalid_argument("there are no shapes to unite");
+  }
+  detail::require_finite("union tolerance", within);
+  for (const Shape* shape : shapes) {
+    detail::require_surfaces(shape->occt(), "union");
+  }
+  return detail::run("union", [&] {
+    try {
+      return united(shapes, within);
+    } catch (const LostMaterial& failure) {
+      // The shapes it lost by their places among those given (mitcad#4219):
+      // in the error's detail and as points inside them.
+      std::vector<std::size_t> lost;
+      for (std::size_t i = 0; i < shapes.size(); ++i) {
+        if (std::find(failure.lost().begin(), failure.lost().end(), shapes[i]) != failure.lost().end()) {
+          lost.push_back(i);
+        }
+      }
+      throw std::runtime_error(detail::lost_inputs_error(shapes, lost, failure.what()));
+    }
+  });
+}
+
+FaceTool face_tool(const Shape& body, const std::vector<std::string>& names) {
+  if (names.empty()) {
+    throw std::invalid_argument("no faces selected");
+  }
+  detail::require_surfaces(body.occt(), "faces");
+  return detail::run("faces", [&] {
+    std::vector<int> indices;
+    for (const std::string& name : names) {
+      const std::vector<int> found = body.find_faces(name);
+      if (found.empty()) {
+        throw std::invalid_argument(no_face_error(name));
+      }
+      for (int face : found) {
+        if (std::find(indices.begin(), indices.end(), face) == indices.end()) {
+          indices.push_back(face);
+        }
+      }
+    }
+    // A copy of the faces as the body orients them (outward from its
+    // material), so that the caps do not add to the body's edges.
+    BRep_Builder builder;
+    TopoDS_Compound selection;
+    builder.MakeCompound(selection);
+    for (int face : indices) {
+      builder.Add(selection, body.face(face));
+    }
+    BRepBuilderAPI_Copy copier(selection);
+    std::vector<TopoDS_Face> faces;
+    for (TopoDS_Iterator it(copier.Shape()); it.More(); it.Next()) {
+      faces.push_back(TopoDS::Face(it.Value()));
+    }
+    if (faces.size() != indices.size()) {
+      throw std::runtime_error("the faces could not be copied");
+    }
+    // The body's edge of each copied edge (both forward: a copy runs as its
+    // original), its faces at each edge and the faces selected, for caps on
+    // the body's own surface (mitcad#3002).
+    EdgeMap original_of;
+    ShapeSet selected;
+    for (std::size_t k = 0; k < faces.size(); ++k) {
+      const TopoDS_Face original = body.face(indices[k]);
+      selected.Add(original);
+      TopExp_Explorer from(original, TopAbs_EDGE);
+      TopExp_Explorer to(faces[k], TopAbs_EDGE);
+      for (; from.More() && to.More(); from.Next(), to.Next()) {
+        if (from.Current().Orientation() == to.Current().Orientation()) {
+          original_of.Bind(to.Current().Oriented(TopAbs_FORWARD), from.Current().Oriented(TopAbs_FORWARD));
+        }
+      }
+    }
+    AncestorMap body_owners;
+    TopExp::MapShapesAndUniqueAncestors(body.occt(), TopAbs_EDGE, TopAbs_FACE, body_owners);
+    TopoDS_Shell shell;
+    builder.MakeShell(shell);
+    for (const TopoDS_Face& face : faces) {
+      builder.Add(shell, face);
+    }
+
+    // The openings: edges on one face only (a seam is on its face twice).
+    NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+        owners;
+    TopExp::MapShapesAndUniqueAncestors(shell, TopAbs_EDGE, TopAbs_FACE, owners);
+    Handle(NCollection_HSequence<TopoDS_Shape>) open_edges = new NCollection_HSequence<TopoDS_Shape>;
+    for (int i = 1; i <= owners.Extent(); ++i) {
+      const TopoDS_Edge& edge = TopoDS::Edge(owners.FindKey(i));
+      const NCollection_List<TopoDS_Shape>& at = owners(i);
+      if (at.Extent() == 1 && !BRep_Tool::Degenerated(edge) &&
+          !BRep_Tool::IsClosed(edge, TopoDS::Face(at.First()))) {
+        open_edges->Append(edge);
+      }
+    }
+    std::vector<TopoDS_Face> caps;
+    // Whether an opening over two faces of the body is closed by caps on
+    // both (caps_on_two, mitcad#4476).
+    bool on_two = false;
+    if (!open_edges->IsEmpty()) {
+      const Handle(NCollection_HSequence<TopoDS_Shape>) wires =
+          ShapeAnalysis_FreeBounds::ConnectEdgesToWires(open_edges, kTolerance, true);
+      for (int i = 1; i <= wires->Length(); ++i) {
+        const TopoDS_Wire wire = TopoDS::Wire(wires->Value(i));
+        if (!BRep_Tool::IsClosed(wire)) {
+          throw std::invalid_argument("the openings of the faces are not closed");
+        }
+        BRepBuilderAPI_MakeFace maker(wire, true);
+        if (maker.IsDone()) {
+          caps.push_back(maker.Face());
+          continue;
+        }
+        // Not planar: the body's surface beside the opening closes it
+        // (mitcad#3002), as the body was before the faces were cut into it.
+        std::optional<TopoDS_Face> cap = cap_on_body(wire, original_of, body_owners, selected);
+        if (cap) {
+          caps.push_back(*cap);
+          continue;
+        }
+        // Over two faces of the body: caps on both, meeting along the curve
+        // between them (mitcad#4476; their removal needs neighbours whose
+        // extensions cross, and tangent ones do not).
+        trace_removal(body, indices);
+        std::optional<std::vector<TopoDS_Face>> two =
+            caps_on_two(wire, original_of, body_owners, selected, body);
+        if (!two) {
+          // Over more faces of the body: they close it, extended.
+          return tool_by_removal(body, indices);
+        }
+        caps.insert(caps.end(), two->begin(), two->end());
+        on_two = true;
+      }
+      caps = nest(std::move(caps));
+    }
+    // Each cap uses its edges the other way round from the face next to it
+    // (the first of its edges that a face has: the edge between two caps on
+    // the body's faces has none).
+    for (TopoDS_Face& cap : caps) {
+      for (TopExp_Explorer edge(cap, TopAbs_EDGE); edge.More(); edge.Next()) {
+        if (!owners.Contains(edge.Current())) {
+          continue;
+        }
+        const TopoDS_Shape& neighbour = owners.FindFromKey(edge.Current()).First();
+        if (orientation_in(cap, edge.Current()) == orientation_in(neighbour, edge.Current())) {
+          cap.Reverse();
+        }
+        break;
+      }
+      builder.Add(shell, cap);
+    }
+
+    // The faces and caps in groups that share edges, a solid of each: faces
+    // of separate cut-outs or bosses (mitcad#719) are not one shell.
+    std::vector<TopoDS_Shape> members;
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> index_of;
+    for (TopoDS_Iterator it(shell); it.More(); it.Next()) {
+      members.push_back(it.Value());
+      index_of.Add(it.Value());
+    }
+    std::vector<int> root(members.size());
+    std::iota(root.begin(), root.end(), 0);
+    const auto find = [&root](int k) {
+      while (root[k] != k) {
+        root[k] = root[root[k]];
+        k = root[k];
+      }
+      return k;
+    };
+    NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+        edge_faces;
+    TopExp::MapShapesAndUniqueAncestors(shell, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+    for (int i = 1; i <= edge_faces.Extent(); ++i) {
+      const NCollection_List<TopoDS_Shape>& at = edge_faces(i);
+      const int first = find(index_of.FindIndex(at.First()) - 1);
+      for (NCollection_List<TopoDS_Shape>::Iterator it(at); it.More(); it.Next()) {
+        const int other = find(index_of.FindIndex(it.Value()) - 1);
+        root[other] = first;
+      }
+    }
+    std::vector<std::vector<std::size_t>> groups;
+    std::vector<int> group_of(members.size(), -1);
+    for (std::size_t k = 0; k < members.size(); ++k) {
+      const int r = find(static_cast<int>(k));
+      if (group_of[r] < 0) {
+        group_of[r] = static_cast<int>(groups.size());
+        groups.emplace_back();
+      }
+      groups[group_of[r]].push_back(k);
+    }
+    FaceTool result;
+    TopoDS_Compound solids;
+    builder.MakeCompound(solids);
+    TopoDS_Shape tool;
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+      TopoDS_Shell part;
+      builder.MakeShell(part);
+      for (std::size_t k : groups[g]) {
+        builder.Add(part, members[k]);
+      }
+      TopoDS_Solid solid;
+      builder.MakeSolid(solid);
+      builder.Add(solid, part);
+      GProp_GProps props;
+      BRepGProp::VolumeProperties(solid, props);
+      // The faces point away from the body's material: outward of a boss,
+      // into a pocket.
+      const bool material = props.Mass() > 0.0;
+      if (g == 0) {
+        result.material = material;
+      } else if (material != result.material) {
+        throw std::invalid_argument("the faces make both bosses and pockets");
+      }
+      if (!material) {
+        builder.MakeSolid(solid);
+        builder.Add(solid, part.Reversed());
+      }
+      if (on_two && !detail::is_valid(solid)) {
+        trace_face_tool("the solid with caps on two faces is not valid");
+        return tool_by_removal(body, indices);
+      }
+      detail::require_valid(solid, "the solid of the faces");
+      builder.Add(solids, solid);
+      tool = solid;
+    }
+    if (groups.size() > 1) {
+      tool = solids;
+    }
+    detail::FaceNamer namer(tool);
+    for (std::size_t k = 0; k < faces.size(); ++k) {
+      for (const std::string& name : body.face_names(indices[k])) {
+        namer.add(faces[k], name);
+      }
+    }
+    namer.finish();
+    result.tool = namer.shape();
+    return result;
+  });
+}
+
+} // namespace mitcad::geometry

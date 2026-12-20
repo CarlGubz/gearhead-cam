@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT
+//! Importer tests on synthetic dumps with the mock kernel.
+//!
+//! This file only declares the test modules. [`support`] holds what several
+//! of them share: the test kernel, the stored-geometry fixture and the
+//! builders of the block design and of sketches. Every other module holds
+//! the tests of one topic with the helpers only that topic uses. A new test
+//! goes into the module of its topic; a helper that two modules need goes
+//! into `support` (items `pub(super)`) and into the `use support::{..}`
+//! list below, which lets every module reach it through `use super::*`.
+
+// The api and the model for the mock kernel, and the replay for it, come
+// compiled from these crates instead of being compiled again here
+// (mitcad#3741); the tests' `TestKernel` still compiles them for itself.
+use mitcad_model_tests_support as _;
+use mitcad_model_tests_support_import as _;
+
+#[allow(unused_imports)]
+use mitcad_dump::Dump;
+#[allow(unused_imports)]
+use mitcad_model::testing::MockKernel;
+#[allow(unused_imports)]
+use mitcad_model::testing::MockShape;
+#[allow(unused_imports)]
+use mitcad_model::{
+    BodyKind, BooleanOp, BooleanOutput, BoundingBox, Chamfer, EdgeName, ExtrudeFeatureSpec,
+    ExtrudeSpec, FilletSet, KernelError, MassProperties, Plane,
+};
+#[allow(unused_imports)]
+use mitcad_model::{Document, FeatureDef};
+#[allow(unused_imports)]
+use serde_json::{Value, json};
+
+#[allow(unused_imports)]
+use super::*;
+// What the replay core's root uses, which these tests reached through
+// `use super::*` while they were in the core's crate (mitcad#785).
+#[allow(unused_imports)]
+use mitcad_dump::{Detail, ItemState, TimelineItem};
+#[allow(unused_imports)]
+use mitcad_import_base::body_scope;
+#[allow(unused_imports)]
+use mitcad_import_base::scaffold::{self, CandidateCore, substitute};
+#[allow(unused_imports)]
+use mitcad_import_replay::internal::ahead::Adding;
+#[allow(unused_imports)]
+use mitcad_import_replay::internal::retry::{Retry, Stay};
+#[allow(unused_imports)]
+use mitcad_import_replay::params::ParamMap;
+#[allow(unused_imports)]
+use mitcad_model::assembly::inverse;
+#[allow(unused_imports)]
+use mitcad_model::features::ValueInput;
+#[allow(unused_imports)]
+use mitcad_model::{
+    BaseInput, BodyUid, ComponentUid, FeatureUid, ImportBody, Kernel, OccurrenceUid,
+    RecomputeMonitor, SketchFrame, Transform,
+};
+#[allow(unused_imports)]
+use std::cell::Cell;
+#[allow(unused_imports)]
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[allow(unused_imports)]
+use std::sync::Arc;
+#[allow(unused_imports)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// The shared test kernel, fixtures and builders.
+mod support;
+#[allow(unused_imports)]
+use support::{
+    LARGE, SMALL, SlowExtrusions, TestGeometry, TestKernel, add, assembly_dump, assert_parametric,
+    at, block_dump, block_history, busy_call_for, circle_sketch, decoded_small_rectangle, dump,
+    edge_point, entity, extrude, extrusion_of, face_point, fillet_item, gcircle, gfixed, gline,
+    gpoint, group_sketch_dump, hash, import, param, point_at, radius, rectangle_sketch, reference,
+    shapes, sketch_query, slow_call, slow_call_for, slow_profile_import, thread_item,
+    timeline_dump, two_rectangles, wall_clock, without_uids,
+};
+
+// The topics.
+mod ahead_tests;
+mod appearance_tests;
+mod body_tests;
+mod component_tests;
+mod constraint_tests;
+mod dressup_tests;
+mod fallback_tests;
+mod learning_tests;
+mod pattern_tests;
+mod primitive_tests;
+mod profile_tests;
+mod replay_tests;
+mod sketch_tests;
+mod sweep_tests;
+mod thread_tests;
+mod watchdog_tests;
+
+// Joints, as-built joints, joint origins and ground items (mitcad#55).
+mod joint_tests;
+
+// Assembly relationships as constraint sets (mitcad#155).
+mod relationship_tests;
+
+// The import's outcomes on the timeline (mitcad#170).
+mod timeline_note_tests;
+
+// Items suppressed in the file as suppressed features (mitcad#180).
+mod suppressed_tests;
+
+// Components of other documents filled from their documents (mitcad#196).
+mod reference_tests;
+
+// Retries on the file's exact state keep the matching bodies (mitcad#283).
+mod retry_tests;
+
+// Results that deviate from the file's, kept at the user's choice
+// (mitcad#379).
+mod deviation_tests;
+
+// Derives: bodies of other documents (mitcad#324).
+mod derive_tests;
+
+// Components' part numbers and descriptions as properties (mitcad#496).
+mod property_tests;
+
+// History replay into a document that already has bodies (mitcad#624).
+mod body_scope_tests;
+
+// Mesh bodies the file stores, as base features (mitcad#1366).
+mod mesh_tests;
+
+// A design modelled with Y up stands on Z up, in its length unit
+// (mitcad#1937).
+mod upright_tests;
+
+// .ipt holes: the face a hole starts from by its direction, holes up to
+// a face (mitcad#2830).
+mod ipt_hole_tests;
+// Ribs and boundary patches of the `.ipt` decoder (mitcad#2790).
+mod rib_patch_tests;
+// Holes up to an object: `OneSideToExtentDefinition` (mitcad#3960).
+mod f3d_hole_extent_tests;
+// Offsets of chains with an elliptical arc as sharp derived offsets
+// (mitcad#4014).
+mod ellipse_offset_4014_tests;
+// An offset's source chain joined where two curves end at one place with
+// a point each (mitcad#4134).
+mod offset_chain_join_4134_tests;
+// A derive made in a version of its source design that is not at hand
+// (mitcad#4185).
+mod derive_other_version_4185_tests;
+// A relationship set between two free occurrences moves the one the file
+// moves (mitcad#4245).
+mod relationship_side_4245_tests;
+// An extrusion of a face no history state holds, by the stored copy the
+// file keeps of it (mitcad#4225).
+mod stored_profile_face_4225_tests;
+// Mid planes between a plane and a sketch the file no longer has
+// (mitcad#4227).
+mod deleted_sketch_mid_plane_4227_tests;
+// A text's letters that overlap their neighbours as profiles (mitcad#2930).
+mod text_letters_tests;
+// A relationship at which the file puts occurrences back where it had
+// them before a captured position (mitcad#4303).
+mod put_back_4303_tests;
+// A face lying on another one that faces the other way: the one facing
+// the way the file's does (mitcad#4383).
+mod split_face_side_4383_tests;
+// The flat patterns a file keeps in assets of their own, counted and kept
+// out of the design's bodies (mitcad#4318).
+mod flat_pattern_assets_4318_tests;
+// An extrusion whose profile's curve its sketch no longer has, where no
+// region gives the stored result: the stored bodies, and why (mitcad#4649).
+mod stale_profile_4649_tests;
+// A tapped hole whose bores the history widens to the thread's minor
+// diameter after the hole's state: the minor diameter (mitcad#4835).
+mod tapped_hole_widened_4835_tests;
+// Each replayed item's time in the report (mitcad#4796).
+mod item_seconds_4796_tests;
+// Past the history's last state, an item after one that fell back is not
+// tried against states that are not there (mitcad#4919).
+mod no_state_left_4919_tests;
+// A stored state with a face narrower than the geometric tolerance: taken
+// out before the next item runs on it, and its note says so (mitcad#4822).
+mod sliver_faces_4822_tests;
+// A tapped hole's widening below the measures' noise relative to a large
+// body still brings the minor diameter first (mitcad#4898).
+mod tapped_hole_widened_large_body_4898_tests;
+// A rounding that failed in the file is skipped without its definitions
+// evaluated (mitcad#5288).
+mod dressup_failed_in_file_5288_tests;
+// An angle dimension of a part saved before 2006, as the .sldprt reader
+// gives it, drives its sketch (mitcad#5458).
+mod sldprt_older_angle_5458_tests;

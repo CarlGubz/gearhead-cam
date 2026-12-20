@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "mitcad-model-tests-drawing-views"
+description = "Tests of the Gearhead CAM model through its JSON api: drawing-views"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+mitcad-model = { workspace = true, features = ["testing"] }
+mitcad-model-api = { path = "../../model-api" }
+mitcad-model-drawing = { path = "../../model-drawing" }
+serde_json.workspace = true
+# The weld symbols' DXF and DWG exports read back (mitcad#4785).
+mitcad-dwg = { path = "../../dwg", default-features = false }
+mitcad-dxf = { path = "../../dxf" }
+# The api's commands for the mock kernel, compiled there once (mitcad#2867).
+mitcad-model-tests-support = { path = "../support" }
