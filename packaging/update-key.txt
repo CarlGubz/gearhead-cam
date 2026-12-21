@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# The public Ed25519 key of Gearhead CAM's releases: a line of 64 hex digits,
+# which `mitcad-release public-key` prints for the release key
+# (docs/updates.md); two lines while the key changes. Gearhead CAM verifies
+# every update manifest and download with them; the build reads them from
+# here (CMake: MITCAD_UPDATE_KEY_FILE).
+#
+# Empty on purpose: MitCad's release key used to be here, and with it a
+# Gearhead CAM build would have accepted MitCad's releases as its own updates
+# and installed MitCad over it. Without a key the build has no update checks
+# (app/CMakeLists.txt: "No release key ... no update checks"); everything
+# else works. To ship signed updates, make a key pair with
+# `mitcad-release`, put the public key's line below, publish releases with
+# update-manifest.json, point app/update/UpdateSettings.cpp (kStableManifest,
+# kReleases) at your repository (README.md, "Automatic updates"),
+# and keep the private key out of the repository.
