@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# Whether Gearhead CAM Cloud links reach this Gearhead CAM (mitcad#2450), the third
+# start: nothing takes the links (the wrapper emptied its location), the
+# question "Let Gearhead CAM open Gearhead CAM Cloud links from web pages?"; Register
+# makes this Gearhead CAM their handler (the wrapper checks its location). Run by
+# the wrappers of link-scheme-ask.mitcad-ui.
+wait-idle
+wait-log '^Links: scheme opens nothing$' 60
+wait-log '^Links: scheme question: Let Gearhead CAM open Gearhead CAM Cloud links from web pages[?]$' 60
+focus-dialog '^Gearhead CAM Cloud Links$|^Let Gearhead CAM open Gearhead CAM Cloud links'
+button '^Register$'
+focus-main
+wait-log '^Links: answer: register$'
+wait-log '^Links: registered$'
+wait-log '^Links: scheme opens this Gearhead CAM$'
+expect-setting links/askScheme true
+expect-never 'TestDriver: FAIL'
